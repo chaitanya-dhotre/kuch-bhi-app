@@ -18,6 +18,10 @@ import 'session_service.dart';
 const senderKeyMaxAge = Duration(days: 7);
 const senderKeyMaxMessages = 100;
 
+/// Set by the sign-out wipe: the next start asks every group for new
+/// sender keys (D5).
+const kP5AskAfterSignIn = 'p5_ask_after_signin';
+
 /// `no_sender_key` waits this long for the envelope before asking (§9).
 const noSenderKeyWait = Duration(minutes: 2);
 
@@ -133,8 +137,18 @@ class SenderKeyService {
       slots.run(conversation, () async {
         final me = await _myId();
         if (me == null) throw StateError('signed out');
-        if (_behind.remove(conversation)) await chain.sync(conversation);
-        final v = await chain.view(conversation);
+        var v = await chain.view(conversation);
+        // A member row the chain doesn't list yet (an accept this phone
+        // hasn't fetched: the live update can be missed) or a head ahead of
+        // ours: fetch first, or the new member gets no key (device check
+        // 2026-12-18). A row with no valid step keeps this true, so such a
+        // group fetches on every send: that costs one request, and it stays
+        // safe.
+        final rows = await db.conversationsDao.getMembersForConversation(conversation);
+        final local = {for (final m in rows) if (m.role != 'left') m.userId};
+        if (_behind.remove(conversation) || !setEquals(local, v.state.members.keys.toSet())) {
+          v = await chain.sync(conversation);
+        }
         if (v.state.fork) throw StateError('fork: sending paused');
         if (!v.state.isMember(me)) throw StateError('not a member');
         var cur = await _current(conversation, me);
@@ -317,7 +331,13 @@ class SenderKeyService {
   /// Whether [requester] may get group message [row] again: a current
   /// member whose membership covered the message (R2-B4).
   Future<bool> resendAllowed(String chat, String requester, MessagesTableData row) async {
-    final s = (await chain.view(chat)).state;
+    var s = (await chain.view(chat)).state;
+    if (!s.isMember(requester)) {
+      // Perhaps an accept this phone hasn't fetched yet.
+      try {
+        s = (await chain.sync(chat)).state;
+      } catch (_) {}
+    }
     if (!s.isMember(requester)) return false;
     final at = row.createdAt.millisecondsSinceEpoch;
     return (await chain.periods(chat, requester)).any((p) => p.covers(at));
@@ -331,13 +351,17 @@ class SenderKeyService {
   }
 
   /// After a sign-in (D5): one empty request per group, to each member.
-  Future<void> askAfterSignIn() async {
-    const flag = 'p5_signin_asked';
-    if (await db.settingsDao.getSetting(flag) != null) return;
+  /// Only after a real sign-out and sign-in ([kP5AskAfterSignIn], set by
+  /// the sign-out wipe), never on a phone's first build-6 start, and spaced
+  /// out so the server's rate limit isn't hit (device check, 2026-12-18).
+  /// The marker stays until every request went out.
+  Future<void> askAfterSignIn({Duration gap = const Duration(milliseconds: 400)}) async {
+    if (await db.settingsDao.getSetting(kP5AskAfterSignIn) == null) return;
     final me = await _myId();
     final convs = await db.customSelect(
       "SELECT DISTINCT conversation FROM chain_steps WHERE status = 'accepted'",
     ).get();
+    var failed = false;
     for (final c in convs) {
       final conversation = c.read<String>('conversation');
       for (final u in (await chain.recipients(conversation)).keys) {
@@ -350,10 +374,12 @@ class SenderKeyService {
             body: base64.encode(utf8.encode(jsonEncode({'v': 1, 'msg': '', 'chat': conversation}))),
           );
         } catch (e) {
+          failed = true;
           debugPrint('[SenderKey] sign-in request failed: $e');
         }
+        if (gap > Duration.zero) await Future<void>.delayed(gap);
       }
     }
-    await db.settingsDao.setSetting(flag, '1');
+    if (!failed) await db.settingsDao.deleteSetting(kP5AskAfterSignIn);
   }
 }

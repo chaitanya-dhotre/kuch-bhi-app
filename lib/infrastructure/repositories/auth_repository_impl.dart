@@ -1,3 +1,4 @@
+import '../../services/sender_key_service.dart' show kP5AskAfterSignIn;
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -608,6 +609,9 @@ class AuthRepositoryImpl implements AuthRepository {
     if (maxGate != null) {
       await db.settingsDao.setSetting(kMaxMinVersionSetting, maxGate);
     }
+    // Signal P5 (D5): the sender keys held here are gone; after the next
+    // sign-in, ask each group for new ones.
+    await db.settingsDao.setSetting(kP5AskAfterSignIn, '1');
     pbClient.sessionEnded.value = false; // after clearAuth: nothing resumes
     await db.contactKeys.clear(); // raw-SQL table, not in allTables
     // Signal P1 raw-SQL tables (not in allTables either). Content and media

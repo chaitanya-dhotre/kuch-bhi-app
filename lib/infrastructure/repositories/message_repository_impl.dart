@@ -901,13 +901,28 @@ class MessageRepositoryImpl implements MessageRepository {
     await _pb.collection('conversation_members').subscribe('*', (event) {
       _cutoffCache.clear(); // membership changed somewhere — recompute
       _syncConversationsBackground();
-      if (event.action != 'create' || event.record == null) return;
+      if (event.record == null) return;
       final r = event.record!;
+      // Signal P5: every step comes with a member-row change (one batch),
+      // and this subscription is re-made with the others on every
+      // reconnect, so it also fetches the chain (the chain's own live
+      // update can be lost; device check 2026-12-18).
+      unawaited(_syncChainIfOn(r.getStringValue('conversation_id')));
+      if (event.action != 'create') return;
       _maybeScheduleRotate(
         r.getStringValue('conversation_id'),
         r.getStringValue('user_id'),
       );
     });
+  }
+
+  Future<void> _syncChainIfOn(String convId) async {
+    if (convId.isEmpty || !await _chainOn(convId)) return;
+    try {
+      await chain!.sync(convId);
+    } catch (e) {
+      debugPrint('[Chain] sync after a member change failed: $e');
+    }
   }
 
   /// Invite-accept self-joins create the member row from the JOINER's device.
