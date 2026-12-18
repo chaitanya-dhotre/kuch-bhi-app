@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Warm Pop light bg (ColorTokens.light.bg) -->
+    <color name="launch_bg">#FAF7F1</color>
+    <!-- Launcher icon plate: bath teal (mascot.md K6) -->
+    <color name="ic_launcher_background">#A9DCD6</color>
+</resources>

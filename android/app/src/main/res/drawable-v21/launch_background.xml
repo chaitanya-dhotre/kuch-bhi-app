@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- B4: the token page colour (values/ light, values-night/ dark), so the
+     native frame never flashes white. The logo is the Flutter splash's job. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/launch_bg" />
+</layer-list>

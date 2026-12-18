@@ -1,0 +1,43 @@
+# kuch bhi's Signal library (signal-protocol.md §1, D-4): stateless, bytes in and bytes out,
+# reached from Dart over dart:ffi. Every version is pinned in Cargo.lock.
+[package]
+name = "kb_signal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Adds kb_test_panic for the host test build only; the shipped .so exports the 17 calls + kb_free.
+test-hooks = []
+
+[dependencies]
+libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.0" }
+# AES-256-GCM for the backup chunk, from the same libsignal tag (already linked by libsignal-protocol).
+signal-crypto = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.0" }
+x-wing = "0.1.1"
+# The versions libsignal v0.109.0 itself uses, so no second copy is linked.
+ed25519-dalek = "3"
+hkdf = "0.13"
+sha2 = "0.11"
+rand = "0.9.4"
+futures = { version = "0.3", default-features = false, features = ["executor"] }
+uuid = "1.5"
+async-trait = "0.1"
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"
+
+[profile.release]
+panic = "unwind"
+lto = true
+codegen-units = 1
+strip = true
+overflow-checks = true
+
+[profile.release.package.curve25519-dalek]
+overflow-checks = false
