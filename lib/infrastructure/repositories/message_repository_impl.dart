@@ -312,6 +312,7 @@ class MessageRepositoryImpl implements MessageRepository {
       _rotateDebounce.clear();
       _repairMissCounts.clear(); // and the repair give-up count is per-user
       _owedChats.clear(); // O3: no catch-up for the previous user's chats
+      _p5Seen.clear(); // signal P5: the next account's groups get their pass
       // P8 (F1 fix): the device-local outbox key lives in a
       // session-scoped secure-storage slot, so the in-memory copy is
       // session-scoped too. Without this, the next keyless enqueue in the
@@ -503,6 +504,28 @@ class MessageRepositoryImpl implements MessageRepository {
       since = DateTime.now().millisecondsSinceEpoch;
       await db.settingsDao.setSetting(raisedAt, '$since');
     }
+    await _p5Groups();
+    try {
+      await c.keyUpdates();
+      await sk.askAfterSignIn();
+    } catch (e) {
+      debugPrint('[Chain] start step failed: $e');
+    }
+  }
+
+  /// Groups this run has already fetched the chain of and checked for an
+  /// `adopt` (cleared at sign-out with the rest of the session state).
+  final _p5Seen = <String>{};
+
+  /// The P5 group pass: fetch each group's chain once per run, and write
+  /// its `adopt` where this phone should. Runs at start and again after
+  /// every conversation sync, because right after a sign-in the group list
+  /// is still empty at start (device check 2026-12-18: Avium's groups).
+  Future<void> _p5Groups() async {
+    final c = chain;
+    if (c == null || !c.raised || !_pb.authStore.isValid) return;
+    final since = int.tryParse(await db.settingsDao.getSetting('p5_raised_at') ?? '') ??
+        DateTime.now().millisecondsSinceEpoch;
     final myId = await _myId();
     final groups = await db.customSelect(
       "SELECT c.id AS id FROM conversations_table c JOIN conversation_members_table m "
@@ -511,20 +534,16 @@ class MessageRepositoryImpl implements MessageRepository {
     ).get();
     for (final g in groups) {
       final convId = g.read<String>('id');
+      if (!_p5Seen.add(convId)) continue;
       try {
         final v = await c.sync(convId);
         if (!v.state.hasChain && await _shouldAdopt(convId, myId, since)) {
           await c.adopt(convId);
         }
       } catch (e) {
+        _p5Seen.remove(convId); // try again after the next conversation sync
         debugPrint('[Chain] start for a group failed: $e');
       }
-    }
-    try {
-      await c.keyUpdates();
-      await sk.askAfterSignIn();
-    } catch (e) {
-      debugPrint('[Chain] start step failed: $e');
     }
   }
 
@@ -1146,6 +1165,7 @@ class MessageRepositoryImpl implements MessageRepository {
     try {
       final myId = await _myId();
       await _syncConversations(myId);
+      unawaited(_p5Groups().catchError((Object e) => debugPrint('[Chain] group pass failed: $e')));
       // D2 (loading-issue fix): post-login / home-watch path — same
       // prefetch as resyncOnResume, so the first chat open after a fresh
       // login (or pm-clear) finds warm keys too.
