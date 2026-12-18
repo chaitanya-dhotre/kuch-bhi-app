@@ -1,7 +1,7 @@
 name: kuch_bhi
 description: A private encrypted messaging app for friends.
 publish_to: 'none'
-version: 1.0.0+5
+version: 1.0.0+6
 
 environment:
   sdk: '>=3.11.0 <4.0.0'

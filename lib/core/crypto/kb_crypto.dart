@@ -202,6 +202,16 @@ class KbCrypto {
     return (record: SenderKeyRecord(o[0]), distribution: o[1]);
   }
 
+  /// The distribution message of an own record that already exists (P5).
+  Uint8List senderKeyDistribution(
+    String ownId,
+    Uint8List distributionId,
+    SenderKeyRecord record,
+  ) => _b.call(
+    'sender_key_dist',
+    KbFields().str(ownId).bytes(distributionId).bytes(record.bytes),
+  )[0];
+
   SenderKeyRecord senderKeyTake(
     String sender,
     Uint8List distributionId,

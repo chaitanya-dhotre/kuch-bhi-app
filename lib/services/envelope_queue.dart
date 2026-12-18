@@ -6,6 +6,7 @@ import '../core/crypto/inner_payload.dart';
 import '../data/local/database/app_database.dart';
 import '../data/local/database/content_key_store.dart';
 import 'encryption_service.dart';
+import 'sender_key_service.dart';
 import 'session_service.dart';
 
 /// Reasons a row is not `ready` (signal-protocol.md §3 state table).
@@ -25,8 +26,8 @@ abstract final class DecryptReason {
   static const belowFloor = 'below_floor';
 }
 
-/// The highest scheme this build reads (P4: 0 to 2).
-const kMaxReadableScheme = 2;
+/// The highest scheme this build reads (P5: 0 to 3).
+const kMaxReadableScheme = 3;
 
 /// The keys a scheme-1 envelope may open with: the chat key's accepted
 /// candidates for version 0 (1:1), or the named group-key version. Empty
@@ -53,6 +54,7 @@ class EnvelopeQueue {
     this.onMissingKey,
     this.onReady,
     this.sessions,
+    this.senderKeys,
     this.myId,
   })  : _db = db,
         _keys = keys,
@@ -75,6 +77,10 @@ class EnvelopeQueue {
   /// Signal P4: scheme-2 rows open through the session service. Without it
   /// (tests of P1 behaviour) scheme 2 waits as `scheme_too_new`.
   final SessionService? sessions;
+
+  /// Signal P5: scheme-3 rows open through sender keys. Without it they
+  /// wait as `scheme_too_new`.
+  final SenderKeyService? senderKeys;
   final Future<String?> Function()? myId;
 
   Future<void>? _running;
@@ -116,6 +122,10 @@ class EnvelopeQueue {
       if (epoch != _epoch()) return; // session ended: write nothing more
       if (row.scheme == 2 && sessions != null && !await _keys.has(row.serverId!)) {
         if (await _openScheme2(row, me)) ready.add(row.localId);
+        continue;
+      }
+      if (row.scheme == 3 && senderKeys != null && !await _keys.has(row.serverId!)) {
+        if (await _openScheme3(row, me)) ready.add(row.localId);
         continue;
       }
       final verdict = await _open(row);
@@ -176,6 +186,28 @@ class EnvelopeQueue {
     return false;
   }
 
+  /// §3 step 2 for scheme 3: the sender key, the head, then one
+  /// transaction for the content and media keys, the floor and the state.
+  Future<bool> _openScheme3(MessagesTableData row, String? me) async {
+    if (row.senderId == me) {
+      await _write(row, 'key_missing', DecryptReason.contentKeyLost);
+      return false;
+    }
+    final r = await senderKeys!.open(row);
+    final p = r.payload;
+    if (p == null) {
+      await _write(row, r.state, r.reason);
+      return false;
+    }
+    transactions++;
+    await _db.transaction(() async {
+      await _storeKeys(row.serverId!, p);
+      await _db.chatFloors.raise(row.conversationId, 3, row.createdAt.millisecondsSinceEpoch);
+      await _db.messagesDao.setDecryptVerdict(row.localId, 'ready', null);
+    });
+    return true;
+  }
+
   Future<void> _write(MessagesTableData row, String state, String? reason) async {
     if (row.decryptState == state && row.decryptReason == reason) return;
     transactions++;
@@ -200,10 +232,12 @@ class EnvelopeQueue {
     final id = row.serverId!;
     // A row whose id already has a content key: "already have it".
     if (await _keys.has(id)) return const _Verdict.duplicate();
-    if (row.scheme > kMaxReadableScheme || (row.scheme == 2 && sessions == null)) {
+    if (row.scheme > kMaxReadableScheme ||
+        (row.scheme == 2 && sessions == null) ||
+        (row.scheme == 3 && senderKeys == null)) {
       return const _Verdict('pending', DecryptReason.schemeTooNew);
     }
-    if (row.scheme == 2) {
+    if (row.scheme >= 2) {
       return null; // a resend may still bring its key; nothing to write
     }
     final env = row.envelope!;

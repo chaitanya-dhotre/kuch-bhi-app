@@ -31,6 +31,7 @@ import '../../../infrastructure/repositories/message_repository_impl.dart'
     show messageRepositoryProvider;
 import '../../../infrastructure/services/group_create_service.dart';
 import '../../../services/encryption_service.dart';
+import '../../../services/signal_providers.dart';
 import '../../chat/message_offline_policy.dart';
 import '../member_key_missing_error.dart';
 
@@ -107,10 +108,15 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
           .toList();
       final allMemberIds = [myId, ...selectedFriends.map((f) => f.friend.id)];
 
+      // Signal P5 (§9): after the raise a group starts with its creator
+      // only, then sends a signed offer to each chosen friend.
+      final chain = ref.read(groupChainServiceProvider);
+      final withChain = chain.raised;
+
       // A group without a key for one member is unrecoverable until another
       // rotation happens. Validate every public key before creating any
       // server rows, so a transient/missing key cannot leave an orphan group.
-      for (final memberId in allMemberIds) {
+      for (final memberId in withChain ? const <String>[] : allMemberIds) {
         final user = await groupService.getUserRecord(memberId);
         if (user.getStringValue('public_key').isEmpty) {
           throw MemberKeyMissingError(memberId);
@@ -132,6 +138,61 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
 
       final convId = conv.id;
       createdConversationId = convId;
+
+      if (withChain) {
+        await chain.create(convId);
+        final mine = await groupService.memberRecord(convId, myId);
+        final iconField = conv.getStringValue('icon');
+        final now = DateTime.now();
+        await db.conversationsDao.upsertConversation(
+          ConversationsTableCompanion.insert(
+            id: convId,
+            type: 'group',
+            name: Value(groupName),
+            iconUrl: Value(iconField.isEmpty
+                ? null
+                : '${groupService.baseUrl}/api/files/conversations/$convId/$iconField'),
+            createdById: myId,
+            onlyAdminsCanMessage: const Value(false),
+            createdAt: DateTime.tryParse(conv.created) ?? now,
+            updatedAt: now,
+          ),
+        );
+        await db.conversationsDao.upsertMember(
+          ConversationMembersTableCompanion.insert(
+            id: mine.id,
+            conversationId: convId,
+            userId: myId,
+            role: const Value('admin'),
+            joinedAt: DateTime.tryParse(mine.created) ?? now,
+          ),
+        );
+        creationCommitted = true;
+        final repo = ref.read(messageRepositoryProvider);
+        for (final f in selectedFriends) {
+          try {
+            await repo.sendGroupInvite(convId, f.friend.id);
+          } catch (e) {
+            // The group stands; the admin can invite them again from Group info.
+            debugPrint('[Group] offer to a friend failed: $e');
+          }
+        }
+        if (context.mounted) {
+          Navigator.of(context).pushAndRemoveUntil(
+            MaterialPageRoute(builder: (_) => ChatScreen(conversation: Conversation(
+              id: convId,
+              type: 'group',
+              name: groupName,
+              iconUrl: iconField.isEmpty
+                  ? null
+                  : '${groupService.baseUrl}/api/files/conversations/$convId/$iconField',
+              otherUser: null,
+            ))),
+            (route) => route.isFirst,
+          );
+        }
+        return;
+      }
 
       // ── b) Add creator as admin ───────────────────────────────
       final myMemberRecord = await groupService.createMemberRecord({
@@ -331,13 +392,13 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
         // live creator-only delete rule permits this and cascades children.
         try {
           await ref.read(groupCreateServiceProvider)
-              .deleteConversation(createdConversationId!);
+              .deleteConversation(createdConversationId);
         } catch (rollbackError) {
           debugPrint('[Group] server rollback failed: $rollbackError');
         }
         try {
           await ref.read(appDatabaseProvider).conversationsDao
-              .deleteConversation(createdConversationId!);
+              .deleteConversation(createdConversationId);
         } catch (rollbackError) {
           debugPrint('[Group] local rollback failed: $rollbackError');
         }

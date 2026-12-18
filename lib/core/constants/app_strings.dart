@@ -143,3 +143,35 @@ const kUnopenableBackupTitle = "Delete a backup this key can't open?";
 const kUnopenableBackupBody =
     "Your server holds a history backup this recovery key can't open. It "
     "wasn't made with your current key. Delete it?";
+
+// ── Signal P5: the signed chain (§9) ──
+
+/// Composer of a group without its first step, after the P5 raise.
+const kWaitingForAdminUpdate = 'Waiting for an admin to update';
+
+/// A fork: two valid steps at one seq (decision D6).
+const kChainForkNotice =
+    "This group's member list was changed in two different ways. Ask an admin to make a new group.";
+
+/// A `create` that doesn't check: sending pauses.
+const kChainUncheckedNotice = "This group's member list couldn't be checked";
+
+/// Group info: a pending signed offer.
+const kInvitedLabel = 'Invited';
+
+/// Group info: an offer past its 7 days.
+const kInviteExpiredLabel = 'Invite expired';
+
+/// The invitee's accept failed its checks.
+const kInviteNoLongerValid = 'Invite no longer valid';
+
+/// Group info: a member with an unverified forced key change (D-7b).
+const kSuspendedLabel = 'Suspended';
+const kReaddAfterCheck = 'Re-add after checking in person';
+
+/// Group info: witness and no-step warnings (§9), naming the person.
+String chainWarningText(String name, String kind) => switch (kind) {
+  'witness_key' => "$name's key in this group's member list differs from the one you have. They get no keys from you until you check it in person.",
+  'no_step' => "$name is in this group's member list without a signed step. They get no keys from you.",
+  _ => "$name's place in this group couldn't be checked.",
+};

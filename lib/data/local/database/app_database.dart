@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/decrypt/body_cache.dart';
 import 'backup_queue_store.dart';
+import 'chain_store.dart';
 import 'chat_floor_store.dart';
 import 'contact_key_store.dart';
 import 'content_key_store.dart';
@@ -82,13 +83,16 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forExecutor(super.executor);
 
   @override
-  int get schemaVersion => 21;
+  int get schemaVersion => 22;
 
   /// Audit F3 pins (raw-SQL table, see [ContactKeyStore]).
   late final ContactKeyStore contactKeys = ContactKeyStore(this);
 
   /// Signal P1 per-chat scheme floors (raw-SQL table, see [ChatFloorStore]).
   late final ChatFloorStore chatFloors = ChatFloorStore(this);
+
+  /// Signal P5 chain steps (raw-SQL table, see [ChainStore]).
+  late final ChainStore chain = ChainStore(this);
 
   /// Signal P1 raw-SQL tables, created in onCreate and the 17 → 18 step.
   Future<void> _createSignalP1Tables() async {
@@ -114,6 +118,7 @@ class AppDatabase extends _$AppDatabase {
           await _createSignalP1Tables();
           await _createSignalP2Tables();
           await customStatement(BackupQueueStore.createSql);
+          await customStatement(ChainStore.createSql);
         },
         onUpgrade: (m, from, to) async {
           if (from < 2) {
@@ -345,6 +350,10 @@ class AppDatabase extends _$AppDatabase {
           if (from < 21) {
             // signal P4: identity pins on contact_keys (§3)
             await ContactKeyStore.addIdentityColumns(this);
+          }
+          if (from < 22) {
+            // signal P5: each group's checked chain steps (§9)
+            await customStatement(ChainStore.createSql);
           }
         },
       );

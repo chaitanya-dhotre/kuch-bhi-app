@@ -13,6 +13,10 @@ const kSchemeOneBuild = 2;
 /// Signal P4: the build whose raise starts scheme 2 in 1:1 chats (§10).
 const kSchemeTwoBuild = 5;
 
+/// Signal P5: the build whose raise starts the signed chain and scheme 3 in
+/// groups that have their first step (§10).
+const kSchemeThreeBuild = 6;
+
 /// Settings keys. `max_min_version_code` survives sign-out (§3); the
 /// sign-out wipe clears `last_app_version`, so the next sign-in writes
 /// `users.app_version` again at once.
@@ -98,6 +102,11 @@ class AppConfigService extends ChangeNotifier {
   /// "Waiting for Ravi to update" for a peer with no identity key.
   bool get p4Raised => (_min ?? 0) >= kSchemeTwoBuild;
 
+  /// Signal P5: the highest gate seen has reached build 6. Phones write
+  /// chain steps and offers only from here (§9), and a group with its
+  /// first step writes scheme 3.
+  bool get p5Raised => (_min ?? 0) >= kSchemeThreeBuild;
+
   /// Fetches the row now. With no network (or an error) the last value
   /// read is kept. A lower server value never lowers [minVersionCode].
   Future<void> refresh() {
@@ -172,6 +181,15 @@ final appConfigProvider = ChangeNotifierProvider<AppConfigService>((ref) {
 final p4RaisedProvider = Provider<bool>((ref) {
   try {
     return ref.watch(appConfigProvider).p4Raised;
+  } catch (_) {
+    return false;
+  }
+});
+
+/// Signal P5: the highest gate seen has reached build 6 (§9).
+final p5RaisedProvider = Provider<bool>((ref) {
+  try {
+    return ref.watch(appConfigProvider).p5Raised;
   } catch (_) {
     return false;
   }

@@ -9,9 +9,11 @@ import '../../core/utils/jpeg_without_exif.dart';
 
 /// PocketBase write/read steps of group creation.
 ///
-/// Moved verbatim from `create_group_screen._createGroup` (Task 10,
-/// guard 5: structure move, no behavior edits). Local Drift / encryption /
-/// navigation orchestration stays in the screen and preserves call order.
+/// Signal P5: after the raise, a new group's first step and its offers are
+/// made by `group_chain_service.dart` (`create`, `makeOffer`); this class
+/// keeps the conversation row, and today's member and group-key writes for
+/// the path before the raise. Local Drift / encryption / navigation
+/// orchestration stays in the screen and preserves call order.
 class GroupCreateService {
   GroupCreateService(this._client);
 
@@ -46,6 +48,13 @@ class GroupCreateService {
     final pb = _client.pb;
     return pb.collection('conversation_members').create(body: body);
   }
+
+  /// The member row [userId] holds in [conversationId] (P5: written in the
+  /// `create` batch, which returns no records).
+  Future<RecordModel> memberRecord(String conversationId, String userId) =>
+      _client.pb.collection('conversation_members').getFirstListItem(
+            'conversation_id="$conversationId"&&user_id="$userId"',
+          );
 
   Future<List<RecordModel>> addMembers({
     required String conversationId,

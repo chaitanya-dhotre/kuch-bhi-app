@@ -1,3 +1,4 @@
+import '../crypto/group_chain.dart' show MemberPeriod;
 import '../decrypt/device_key_store.dart';
 
 /// Group-history visibility (spec D1): non-media rows whose body cannot
@@ -31,15 +32,24 @@ import '../decrypt/device_key_store.dart';
 /// Signal P1 (§3): after the reader joined, a row with a `decrypt_reason`
 /// shows too, as its reason line ("Waiting for this message…", "This
 /// message couldn't be checked"), never as ciphertext.
+///
+/// Signal P5 (§9): in a group with a chain, [periods] (the reader's
+/// membership periods from the chain) replace [memberJoinedAt]: outside
+/// every period a row shows only when it opens. A re-added member sees the
+/// chain's "removed" and "joined" lines where the gap was (D-20).
 bool isGroupRowVisible({
   required DateTime createdAt,
   required DateTime? memberJoinedAt,
   required String decryptState,
   required String type,
   String? decryptReason,
+  List<MemberPeriod>? periods,
 }) {
   final opens = decryptState == 'ready' || decryptState == kDeviceSealedState;
-  if (memberJoinedAt != null && createdAt.isBefore(memberJoinedAt)) {
+  if (periods != null) {
+    final ms = createdAt.millisecondsSinceEpoch;
+    if (!periods.any((p) => p.covers(ms))) return opens;
+  } else if (memberJoinedAt != null && createdAt.isBefore(memberJoinedAt)) {
     return opens;
   }
   const mediaTypes = {'image', 'video', 'voice', 'document', 'file'};

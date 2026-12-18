@@ -148,6 +148,9 @@ class RequestSnapshotCache {
                 'status': r.status,
                 'createdAt': r.createdAt.toIso8601String(),
                 'invitedBy': _encodeUser(r.invitedBy),
+                if (r.offer != null) 'offer': r.offer,
+                if (r.offerExpires != null) 'offerExpires': r.offerExpires!.toIso8601String(),
+                if (r.memberNames.isNotEmpty) 'members': r.memberNames,
               },
             )
             .toList(),
@@ -221,6 +224,9 @@ class RequestSnapshotCache {
       invitedBy: invitedBy,
       status: m['status'] is String ? m['status'] as String : 'pending',
       createdAt: DateTime.tryParse('${m['createdAt']}') ?? DateTime.now(),
+      offer: m['offer'] is String ? m['offer'] as String : null,
+      offerExpires: m['offerExpires'] is String ? DateTime.tryParse(m['offerExpires'] as String) : null,
+      memberNames: m['members'] is List ? (m['members'] as List).whereType<String>().toList() : const [],
     );
   }
 }

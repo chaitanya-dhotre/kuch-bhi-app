@@ -9,6 +9,9 @@ class GroupInvite {
     required this.invitedBy,
     required this.status,
     required this.createdAt,
+    this.offer,
+    this.offerExpires,
+    this.memberNames = const [],
   });
 
   final String id;
@@ -21,6 +24,16 @@ class GroupInvite {
   /// 'pending' | 'accepted' | 'declined'
   final String status;
   final DateTime createdAt;
+
+  /// Signal P5 (§9): the admin's signed offer as written in
+  /// `group_invites.offer`, null for an invite from a build before P5.
+  final String? offer;
+
+  /// When the offer expires (7 days after it was made).
+  final DateTime? offerExpires;
+
+  /// Members of the group as its chain lists them (names this phone knows).
+  final List<String> memberNames;
 
   bool get isPending => status == 'pending';
 }

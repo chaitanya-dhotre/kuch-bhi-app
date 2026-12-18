@@ -46,6 +46,17 @@ pub fn sender_key_new(mut i: In) -> R<Out> {
     Ok(Out::default().field(&s.bytes()?).field(skdm.serialized()))
 }
 
+/// The distribution message for an own record that already exists, at its
+/// current iteration (a new member of the same generation, P5 hand-over).
+pub fn sender_key_dist(mut i: In) -> R<Out> {
+    let me = addr(i.field()?)?;
+    let d = dist(&mut i)?;
+    let mut s = One::load(Some(i.field()?))?;
+    i.end()?;
+    let skdm = block_on(create_sender_key_distribution_message(&me, d, &mut s, &mut rand::rng()))?;
+    Ok(Out::default().field(skdm.serialized()))
+}
+
 pub fn sender_key_take(mut i: In) -> R<Out> {
     let sender = addr(i.field()?)?;
     let d = dist(&mut i)?;

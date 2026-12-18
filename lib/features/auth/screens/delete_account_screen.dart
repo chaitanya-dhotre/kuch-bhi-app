@@ -1,3 +1,4 @@
+import '../../../services/signal_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -109,6 +110,9 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
       _busy = true;
       _error = null;
     });
+    // Signal P5 (D-14): a signed leave in each group first, so members'
+    // chains show it. A wrong password below still leaves those groups.
+    await ref.read(groupChainServiceProvider).leaveAll();
     final error = await ref
         .read(authProvider.notifier)
         .deleteAccount(password: password, googleIdToken: googleIdToken);

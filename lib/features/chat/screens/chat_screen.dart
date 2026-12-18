@@ -17,7 +17,9 @@ import '../../../data/local/database/app_database.dart';
 import '../../../domain/entities/conversation.dart';
 import '../../../domain/entities/message.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart';
-import '../../../services/app_config_service.dart' show p4RaisedProvider;
+import '../../../services/app_config_service.dart' show p4RaisedProvider, p5RaisedProvider;
+import '../../../services/signal_providers.dart' show groupChainViewProvider;
+import '../../../core/constants/app_strings.dart' show kWaitingForAdminUpdate, kChainForkNotice;
 import '../../../services/presence_service.dart';
 import '../../../services/fcm_service.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
@@ -1066,7 +1068,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         ? bannerUser
         : null;
 
-    final canSend = canSendIn(
+    // Signal P5 (§9): a forked chain stops sending in this group.
+    final chainFork = conv.isGroup &&
+        (ref.watch(groupChainViewProvider(_cid)).asData?.value?.state.fork ?? false);
+
+    final canSend = !chainFork && canSendIn(
       conv,
       myRole: myMember?.groupRole,
       keyReady: keyReady,
@@ -1082,7 +1088,11 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               ? (blockedBy != null
                     ? "Check ${blockedBy.displayName}'s new security code "
                           'to send here.'
+                    : ref.watch(p5RaisedProvider)
+                    ? kWaitingForAdminUpdate
                     : 'Waiting for a group admin to come online and share the group key…')
+              : chainFork
+              ? kChainForkNotice
               : null);
 
     return PopScope(

@@ -205,6 +205,7 @@ export! {
     kb_session_decrypt => session::session_decrypt,
     kb_decryption_error => session::decryption_error,
     kb_sender_key_new => group::sender_key_new,
+    kb_sender_key_dist => group::sender_key_dist,
     kb_sender_key_take => group::sender_key_take,
     kb_group_encrypt => group::group_encrypt,
     kb_group_decrypt => group::group_decrypt,

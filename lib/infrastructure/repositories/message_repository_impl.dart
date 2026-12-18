@@ -30,6 +30,7 @@ import '../../core/utils/serial_per_key.dart';
 import '../../core/utils/session_epoch.dart';
 import '../../core/utils/sync_cursor.dart';
 import '../../data/local/database/app_database.dart';
+import '../../data/local/database/chain_store.dart';
 import '../../data/local/database/contact_key_store.dart';
 import '../../data/local/database/content_key_store.dart';
 import '../../core/crypto/inner_payload.dart';
@@ -52,6 +53,8 @@ import '../../services/encryption_service.dart';
 import '../../services/envelope_inbox.dart';
 import '../../services/envelope_queue.dart';
 import '../../services/identity_service.dart';
+import '../../services/group_chain_service.dart';
+import '../../services/sender_key_service.dart';
 import '../../services/session_service.dart';
 import '../../services/signal_providers.dart';
 import '../../services/media_upload_service.dart';
@@ -143,6 +146,8 @@ class MessageRepositoryImpl implements MessageRepository {
     this.identity,
     this.sessions,
     this.inbox,
+    this.chain,
+    this.senderKeys,
   }) {
     // ── Task 3: the OutboxWorker owns the drain FSM, the connectivity
     // listener (moved from _initConnectivityRetry) and stale-`sending`
@@ -204,8 +209,14 @@ class MessageRepositoryImpl implements MessageRepository {
       onReady: (ids) => unawaited(decryptPass.runFor(ids).catchError(
           (Object e) => debugPrint('[Envelope] body read failed: $e'))),
       sessions: sessions,
+      senderKeys: senderKeys,
       myId: () => storage.getCurrentUserId(),
     );
+    // Signal P5: a sender key that arrives re-runs held scheme-3 rows; new
+    // chain steps write their system lines on this phone (§2).
+    senderKeys?.onKeyArrived = () => unawaited(envelopeQueue.run());
+    chain?.onNewStep = _lineForStep;
+    identity?.onOwnKeysChanged = () async => chain?.keyUpdates();
     // Signal P4: key changes write their chat lines and re-run held rows
     // and held sends; a resend's key reaches the decrypt pass.
     identity?.onLine = _emitIdLine;
@@ -327,6 +338,8 @@ class MessageRepositoryImpl implements MessageRepository {
         _mediaResumeRetry?.cancel();
         identity?.stop(); // signal P4: no bundle or envelope watch either
         inbox?.stop();
+        chain?.stop(); // signal P5: no chain watch, no cached views
+        senderKeys?.stop();
         _teardown();
       }
     });
@@ -409,6 +422,10 @@ class MessageRepositoryImpl implements MessageRepository {
   final SessionService? sessions;
   final EnvelopeInbox? inbox;
 
+  /// Signal P5 (optional so tests of earlier parts build the repo alone).
+  final GroupChainService? chain;
+  final SenderKeyService? senderKeys;
+
   /// Signal P1 start: re-queue rows a newly readable scheme left behind,
   /// open waiting envelopes, read the gate, write `users.app_version`.
   Future<void> _signalStart() async {
@@ -438,9 +455,19 @@ class MessageRepositoryImpl implements MessageRepository {
       if (!await cfg.readyForSend()) return null;
       gate = cfg.writableScheme(conversationId, isGroup: isGroup);
       minFloor = cfg.minFloorFromGate(conversationId, isGroup: isGroup);
+      // Signal P5 (§2): from the raise, a group with its first step writes
+      // scheme 3 and never goes below it.
+      if (isGroup && await _chainOn(conversationId)) gate = minFloor = 3;
     }
     final floor = await db.chatFloors.floorFor(conversationId, minFloor);
     return gate > floor ? gate : floor;
+  }
+
+  /// Signal P5: the raise is seen and [conversationId] has its first step,
+  /// so the chain path replaces today's group-key paths (§9).
+  Future<bool> _chainOn(String conversationId) async {
+    final c = chain;
+    return c != null && c.raised && await c.hasChain(conversationId);
   }
 
   /// Signal P4 at each start and after sign-in: the owner's identity
@@ -457,7 +484,65 @@ class MessageRepositoryImpl implements MessageRepository {
     if (box != null) {
       unawaited(box.run());
       unawaited(box.watch());
+    }    await signalP5Start();
+  }
+
+  /// Signal P5 at each start and after sign-in (§9): follow new steps,
+  /// fetch each group's chain, write the group's `adopt` where this phone
+  /// should, the key updates after its own reset or change, and the
+  /// one-per-group requests after a sign-in (D5).
+  Future<void> signalP5Start() async {
+    final c = chain, sk = senderKeys;
+    if (c == null || sk == null) return;
+    sk.start();
+    unawaited(c.watch());
+    if (!c.raised) return;
+    const raisedAt = 'p5_raised_at';
+    var since = int.tryParse(await db.settingsDao.getSetting(raisedAt) ?? '');
+    if (since == null) {
+      since = DateTime.now().millisecondsSinceEpoch;
+      await db.settingsDao.setSetting(raisedAt, '$since');
     }
+    final myId = await _myId();
+    final groups = await db.customSelect(
+      "SELECT c.id AS id FROM conversations_table c JOIN conversation_members_table m "
+      "ON m.conversation_id = c.id WHERE c.type = 'group' AND m.user_id = ? AND m.role != 'left'",
+      variables: [Variable.withString(myId)],
+    ).get();
+    for (final g in groups) {
+      final convId = g.read<String>('id');
+      try {
+        final v = await c.sync(convId);
+        if (!v.state.hasChain && await _shouldAdopt(convId, myId, since)) {
+          await c.adopt(convId);
+        }
+      } catch (e) {
+        debugPrint('[Chain] start for a group failed: $e');
+      }
+    }
+    try {
+      await c.keyUpdates();
+      await sk.askAfterSignIn();
+    } catch (e) {
+      debugPrint('[Chain] start step failed: $e');
+    }
+  }
+
+  /// §9 `adopt`: the first admin to open build 6 after the raise; if none
+  /// has 7 days after this phone saw the raise, or the group has no admin,
+  /// the earliest-joined active member (bible §7.1).
+  Future<bool> _shouldAdopt(String convId, String myId, int raisedAtMs) async {
+    final members = (await db.conversationsDao.getMembersForConversation(convId))
+        .where((m) => m.role != 'left')
+        .toList();
+    final me = members.where((m) => m.userId == myId).firstOrNull;
+    if (me == null) return false;
+    if (me.role == 'admin') return true;
+    final noAdmin = !members.any((m) => m.role == 'admin');
+    final waited = DateTime.now().millisecondsSinceEpoch - raisedAtMs > const Duration(days: 7).inMilliseconds;
+    if (!noAdmin && !waited) return false;
+    members.sort((a, b) => a.joinedAt.compareTo(b.joinedAt));
+    return members.first.userId == myId;
   }
 
   /// A §8 key-change line in every chat shared with [userId].
@@ -483,6 +568,24 @@ class MessageRepositoryImpl implements MessageRepository {
       throw const MissingKeyException('scheme 2: peer not ready');
     }
     return peer;
+  }
+
+  /// Signal P5 (§9): seals [p] with this phone's sender key, carrying the
+  /// chain head. Held (a missing key) while a member can't get the key
+  /// yet, the chain has forked, or this phone isn't a member.
+  Future<String> _sealScheme3(String conversationId, InnerPayload p) async {
+    final s = senderKeys;
+    if (s == null) throw const MissingKeyException('scheme 3: no sender keys');
+    final head = await s.head(conversationId);
+    if (head == null) throw const MissingKeyException('scheme 3: no chain');
+    try {
+      return await s.seal(
+        conversationId,
+        InnerPayload(id: p.id, chat: p.chat, contentKey: p.contentKey, media: p.media, head: head).encode(),
+      );
+    } on StateError catch (e) {
+      throw MissingKeyException('scheme 3: ${e.message}');
+    }
   }
 
   /// §3 "Deleting keys": the message's content and media keys go, under
@@ -811,6 +914,12 @@ class MessageRepositoryImpl implements MessageRepository {
   /// Key distribution must come from a key-holding device: any admin of the
   /// group rotates (debounced) so the joiner receives the current key.
   Future<void> _maybeScheduleRotate(String convId, String newUserId) async {
+    // Signal P5 (§9): a group with its first step starts a new sender key
+    // instead of rotating today's group key.
+    if (await _chainOn(convId)) {
+      await senderKeys?.newSenderKey(convId);
+      return;
+    }
     if (convId.isEmpty) return;
     final myId = await _myId();
     if (myId.isEmpty || newUserId == myId) return;
@@ -1403,6 +1512,19 @@ class MessageRepositoryImpl implements MessageRepository {
     return cutoff;
   }
 
+  /// Signal P5 (§9 "Who sees which messages"): this member's periods from
+  /// the chain, null for a group without one. A period listed by `adopt`
+  /// starts at today's [joinedAt].
+  Future<List<MemberPeriod>?> _myPeriods(String convId, DateTime? joinedAt) async {
+    final c = chain;
+    if (c == null || !await c.hasChain(convId)) return null;
+    final me = await _myId();
+    return [
+      for (final p in await c.periods(convId, me))
+        MemberPeriod(me, p.fromMs ?? joinedAt?.millisecondsSinceEpoch, p.toMs),
+    ];
+  }
+
   Future<List<Message>> _rowsToMessages(List<MessagesTableData> rows) async {
     final myId = await _myId();
     if (rows.isEmpty) return [];
@@ -1414,6 +1536,10 @@ class MessageRepositoryImpl implements MessageRepository {
     // locally (fresh install/sync race, or membership loss). Fail closed
     // instead of exposing the full server history while the cutoff is null.
     if (conv?.type == 'group' && joinedAt == null) return [];
+    // Signal P5: a group with a chain uses this member's periods from it.
+    final periods = conv?.type == 'group'
+        ? await _myPeriods(rows.first.conversationId, joinedAt)
+        : null;
     return [
       for (final r in rows)
         if (joinedAt == null ||
@@ -1423,6 +1549,7 @@ class MessageRepositoryImpl implements MessageRepository {
               decryptState: r.decryptState,
               type: r.type,
               decryptReason: r.decryptReason,
+              periods: periods,
             ))
           _rowToMessage(r, myId),
     ];
@@ -1729,15 +1856,18 @@ class MessageRepositoryImpl implements MessageRepository {
     try {
       // Signal P4: scheme 2 seals to the peer's session, not the chat key.
       final peer = scheme == 2 ? await _scheme2Peer(conversationId, myId) : null;
-      key = peer != null ? const <int>[] : await _getConvKey(conversationId, myId);
+      key = peer != null || scheme == 3
+          ? const <int>[]
+          : await _getConvKey(conversationId, myId);
       if (scheme == 0) {
         // Step 3: today's encrypt under the chat or group key.
         encrypted = await encryption.encryptMessage(body, key);
       } else {
         // Step 4: scheme 1 or 2. A row without a usable content key (queued
         // by build 1, or bound to another id) gets one now.
-        final version =
-            peer != null ? 0 : await _envelopeVersionFor(conversationId, key);
+        final version = peer != null || scheme == 3
+            ? 0
+            : await _envelopeVersionFor(conversationId, key);
         if (version == null) {
           throw const MissingKeyException('group key version unknown');
         }
@@ -1748,14 +1878,16 @@ class MessageRepositoryImpl implements MessageRepository {
           contentKey = encryption.newContentKey();
           encrypted = await encryption.encryptBody(body, contentKey, rid);
         }
-        final payload = InnerPayload(
-                id: rid, chat: conversationId, contentKey: contentKey)
-            .encode();
+        final inner = InnerPayload(
+            id: rid, chat: conversationId, contentKey: contentKey);
+        final payload = inner.encode();
         envelope = msg.scheme == scheme &&
                 msg.envelope != null &&
                 rowContentKey != null &&
                 rowRecordId == rid
             ? msg.envelope // a retry sends the same bytes
+            : scheme == 3
+            ? await _sealScheme3(conversationId, inner)
             : peer != null
             ? await sessions!.seal(peer, payload)
             : await encryption.sealEnvelopeV1(payload, key, version, rid);
@@ -2305,14 +2437,15 @@ class MessageRepositoryImpl implements MessageRepository {
       try {
         final peer =
             scheme == 2 ? await _scheme2Peer(conversationId, myId) : null;
-        key = peer != null
+        key = peer != null || scheme == 3
             ? const <int>[]
             : await _getConvKey(conversationId, myId);
         if (scheme == 0) {
           encrypted = await encryption.encryptMessage(durationText ?? '', key);
         } else {
-          final version =
-              peer != null ? 0 : await _envelopeVersionFor(conversationId, key);
+          final version = peer != null || scheme == 3
+              ? 0
+              : await _envelopeVersionFor(conversationId, key);
           if (version == null) {
             throw const MissingKeyException('group key version unknown');
           }
@@ -2350,7 +2483,7 @@ class MessageRepositoryImpl implements MessageRepository {
           crypt = MediaCrypt(id: mediaId, file: file, thumb: thumb);
           encrypted =
               await encryption.encryptBody(durationText ?? '', ck, localId);
-          final payload = InnerPayload(
+          final inner = InnerPayload(
             id: localId,
             chat: conversationId,
             contentKey: ck,
@@ -2362,8 +2495,11 @@ class MessageRepositoryImpl implements MessageRepository {
                 thumbSha256: thumb?.sha256,
               ),
             ],
-          ).encode();
-          envelope = peer != null
+          );
+          final payload = inner.encode();
+          envelope = scheme == 3
+              ? await _sealScheme3(conversationId, inner)
+              : peer != null
               ? await sessions!.seal(peer, payload)
               : await encryption.sealEnvelopeV1(payload, key, version, localId);
         }
@@ -4073,6 +4209,9 @@ class MessageRepositoryImpl implements MessageRepository {
   Future<bool> hasUsableKey(String conversationId) async {
     final conv = await db.conversationsDao.getConversationById(conversationId);
     if (conv?.type != 'group') return true;
+    // Signal P5: a group with a chain needs no group key; its sends wait on
+    // sender-key hand-overs in the drain instead.
+    if (await _chainOn(conversationId)) return true;
     try {
       // Local-first (loading-issue fix, D1): a resident key set satisfies
       // the readiness gate without a blocking group_keys round-trip — the
@@ -4124,6 +4263,29 @@ class MessageRepositoryImpl implements MessageRepository {
     final myId = await _myId();
     if (!await isCurrentUserAdmin(conversationId)) {
       throw Exception('Not an admin');
+    }
+    // Signal P5 (§9 invites): after the raise every invite carries a signed
+    // offer. The offer can't be changed once written, so a re-invite
+    // replaces the old row instead of flipping it back to pending.
+    final c = chain;
+    if (c != null && c.raised) {
+      final offer = await c.makeOffer(conversationId, userId);
+      try {
+        final old = await _pb.collection('group_invites').getFirstListItem(
+              'conversation_id="$conversationId"&&invited_user_id="$userId"',
+            );
+        await _pb.collection('group_invites').delete(old.id);
+      } on ClientException catch (e) {
+        if (e.statusCode != 404) rethrow;
+      }
+      await _pb.collection('group_invites').create(body: {
+        'conversation_id': conversationId,
+        'invited_user_id': userId,
+        'invited_by': myId,
+        'status': 'pending',
+        'offer': offer,
+      });
+      return;
     }
     // Idempotent: one invite per (conversation, user) — UNIQUE index
     // server-side. Re-invite flips an existing row back to pending.
@@ -4187,6 +4349,22 @@ class MessageRepositoryImpl implements MessageRepository {
       final convName = r.expand['conversation_id']?.firstOrNull?.getStringValue(
         'name',
       );
+      // Signal P5: after the raise an invite with no signed offer (from a
+      // build before P5) is void; the inviter invites again.
+      final offerRaw = r.getStringValue('offer');
+      final offer = offerRaw.isEmpty ? null : SignedOffer.decode(offerRaw);
+      if (chain?.raised == true && offer == null) continue;
+      final names = <String>[];
+      if (offer != null && chain != null) {
+        try {
+          final v = await chain!.sync(r.getStringValue('conversation_id'));
+          for (final u in v.state.members.keys) {
+            names.add((await db.usersDao.getUserById(u))?.displayName ?? 'Someone');
+          }
+        } catch (e) {
+          debugPrint('[Invite] chain read failed: $e');
+        }
+      }
       invites.add(
         GroupInvite(
           id: r.id,
@@ -4205,6 +4383,11 @@ class MessageRepositoryImpl implements MessageRepository {
           status: r.getStringValue('status'),
           createdAt:
               DateTime.tryParse(r.getStringValue('created')) ?? DateTime.now(),
+          offer: offer == null ? null : offerRaw,
+          offerExpires: offer == null
+              ? null
+              : DateTime.fromMillisecondsSinceEpoch(offer.expires * 1000),
+          memberNames: names,
         ),
       );
     }
@@ -4217,6 +4400,23 @@ class MessageRepositoryImpl implements MessageRepository {
     if (myId.isEmpty) throw Exception('Not authenticated');
     final invite = await _pb.collection('group_invites').getOne(inviteId);
     final convId = invite.getStringValue('conversation_id');
+
+    // Signal P5 (§9): after the raise, accepting writes the `accept` step
+    // (offer embedded), this phone's member row and the invite's status in
+    // one batch. The join line comes from the step on every phone.
+    final c = chain;
+    if (c != null && c.raised) {
+      final offer = invite.getStringValue('offer');
+      if (offer.isEmpty) throw const ChainException('invalid');
+      await c.accept(convId, inviteId, offer);
+      _invalidateCutoff(convId);
+      try {
+        await _syncConversationsBackground();
+      } catch (e) {
+        debugPrint('[Invite] post-accept sync failed: $e');
+      }
+      return;
+    }
 
     // Self-join — conversation_members.createRule's invite clause covers
     // this. A 400 here can be a UNIQUE(conversation_id,user_id) duplicate or
@@ -4335,13 +4535,23 @@ class MessageRepositoryImpl implements MessageRepository {
           batch: 100,
         );
     final out = <PendingGroupInvite>[];
+    final raised = chain?.raised == true;
+    final nowS = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     for (final r in rows) {
       final u = r.expand['invited_user_id']?.firstOrNull;
       if (u == null) continue;
+      var status = r.getStringValue('status');
+      // Signal P5: an offer-less invite is void after the raise, and a
+      // pending offer past its 7 days shows as expired.
+      final offer = SignedOffer.decode(r.getStringValue('offer'));
+      if (raised && status == 'pending') {
+        if (offer == null) continue;
+        if (nowS > offer.expires) status = 'expired';
+      }
       out.add(
         PendingGroupInvite(
           inviteId: r.id,
-          status: r.getStringValue('status'),
+          status: status,
           user: _inviteRecordToUser(u),
         ),
       );
@@ -4382,6 +4592,23 @@ class MessageRepositoryImpl implements MessageRepository {
       throw StateError('The group must retain an admin.');
     }
 
+    // Signal P5 (§9): a group with a chain writes the signed `remove` and
+    // the member-row delete in one batch; the line comes from the step.
+    if (await _chainOn(conversationId)) {
+      final ids = [
+        for (final r in liveMembers)
+          if (r.getStringValue('user_id') == userId) r.id,
+      ];
+      await chain!.remove(conversationId, userId, ids);
+      await _purgeInvites(conversationId, userId);
+      _invalidateCutoff(conversationId);
+      await (db.delete(db.conversationMembersTable)..where(
+            (t) => t.conversationId.equals(conversationId) & t.userId.equals(userId),
+          ))
+          .go();
+      return;
+    }
+
     // Capture display names BEFORE we drop the membership rows / caches.
     final removedName = await _userName(userId);
     final adminName = await _userName(myId);
@@ -4403,20 +4630,7 @@ class MessageRepositoryImpl implements MessageRepository {
 
     // 2) Purge any pending invite for this user in this conversation — a live
     //    invite would let them self-rejoin after being removed.
-    try {
-      final invs = await _pb
-          .collection('group_invites')
-          .getFullList(
-            filter:
-                'conversation_id="$conversationId"&&invited_user_id="$userId"',
-            batch: 20,
-          );
-      for (final inv in invs) {
-        await _pb.collection('group_invites').delete(inv.id);
-      }
-    } catch (e) {
-      debugPrint('[Group] invite purge on remove failed: $e');
-    }
+    await _purgeInvites(conversationId, userId);
 
     // 3) Emit "X was removed by Y" only on success, BEFORE the key
     //    rotation. The removed member still holds the CURRENT group key in
@@ -4453,6 +4667,23 @@ class MessageRepositoryImpl implements MessageRepository {
     await _rotateGroupKey(conversationId, myId);
   }
 
+  Future<void> _purgeInvites(String conversationId, String userId) async {
+    try {
+      final invs = await _pb
+          .collection('group_invites')
+          .getFullList(
+            filter:
+                'conversation_id="$conversationId"&&invited_user_id="$userId"',
+            batch: 20,
+          );
+      for (final inv in invs) {
+        await _pb.collection('group_invites').delete(inv.id);
+      }
+    } catch (e) {
+      debugPrint('[Group] invite purge on remove failed: $e');
+    }
+  }
+
   /// Test seam (F3 C1): one rotation through the per-chat slot.
   @visibleForTesting
   Future<void> debugRotateGroupKey(String convId, String myId) =>
@@ -4464,6 +4695,12 @@ class MessageRepositoryImpl implements MessageRepository {
       _rotations.run(convId, () => _rotateGroupKeyNow(convId, myId));
 
   Future<void> _rotateGroupKeyNow(String convId, String myId) async {
+    // Signal P5 (§9): a group with its first step starts a new sender key
+    // instead of rotating today's group key.
+    if (await _chainOn(convId)) {
+      await senderKeys?.newSenderKey(convId);
+      return;
+    }
     final rotateWatch = Stopwatch()..start();
     // Version allocation is not a server transaction. If another admin wins
     // the same max+1 race, never overwrite its row with ciphertext for a
@@ -4583,6 +4820,11 @@ class MessageRepositoryImpl implements MessageRepository {
         .getFirstListItem(
           'conversation_id="$conversationId"&&user_id="$userId"',
         );
+    if (await _chainOn(conversationId)) {
+      await chain!.setRole(conversationId, userId, 'admin', rec.id);
+      await _setLocalRole(conversationId, userId, 'admin');
+      return;
+    }
     await _pb
         .collection('conversation_members')
         .update(rec.id, body: {'role': 'admin'});
@@ -4622,6 +4864,11 @@ class MessageRepositoryImpl implements MessageRepository {
         .getFirstListItem(
           'conversation_id="$conversationId"&&user_id="$userId"',
         );
+    if (await _chainOn(conversationId)) {
+      await chain!.setRole(conversationId, userId, 'member', rec.id);
+      await _setLocalRole(conversationId, userId, 'member');
+      return;
+    }
     await _pb
         .collection('conversation_members')
         .update(rec.id, body: {'role': 'member'});
@@ -4642,6 +4889,12 @@ class MessageRepositoryImpl implements MessageRepository {
       debugPrint('[Group] demote system message emit failed: $e');
     }
   }
+
+  Future<void> _setLocalRole(String conversationId, String userId, String role) =>
+      (db.update(db.conversationMembersTable)..where(
+            (t) => t.conversationId.equals(conversationId) & t.userId.equals(userId),
+          ))
+          .write(ConversationMembersTableCompanion(role: Value(role)));
 
   @override
   Future<void> setOnlyAdminsCanMessage(
@@ -4685,6 +4938,17 @@ class MessageRepositoryImpl implements MessageRepository {
     final rec = await _pb
         .collection('conversation_members')
         .getFirstListItem('conversation_id="$conversationId"&&user_id="$myId"');
+
+    // Signal P5 (§9): the signed `leave` and the member-row delete in one
+    // batch; every phone writes the "left" line from the step.
+    if (await _chainOn(conversationId)) {
+      await chain!.leave(conversationId, rec.id);
+      await senderKeys?.dropSender(conversationId, myId);
+      await encryption.clearCurrentGroupKey(conversationId);
+      _invalidateCutoff(conversationId);
+      if (me != null) await _setLocalRole(conversationId, myId, 'left');
+      return;
+    }
 
     // Emit BEFORE the delete: the messages create rule needs a current
     // member, so a post after it was refused and no one saw "left". The row
@@ -5055,6 +5319,12 @@ class MessageRepositoryImpl implements MessageRepository {
       _rotations.run(convId, () => _checkGroupKeyHoldersNow(convId));
 
   Future<void> _checkGroupKeyHoldersNow(String convId) async {
+    // Signal P5 (§9): a group with its first step starts a new sender key
+    // instead of rotating today's group key.
+    if (await _chainOn(convId)) {
+      await senderKeys?.newSenderKey(convId);
+      return;
+    }
     final myId = await _myId();
     if (myId.isEmpty) return;
     // Local gate first: plain members' phones make no request.
@@ -6811,6 +7081,39 @@ class MessageRepositoryImpl implements MessageRepository {
     bodyCache.put(id, keyChangeLineTextFor(id, name));
   }
 
+  /// Signal P5 (§2): a new accepted step writes its system line on this
+  /// phone only. Its id carries the step's hash, so a resync writes nothing
+  /// twice; the decrypt pass rebuilds the text from the step.
+  Future<void> _lineForStep(String convId, ChainRow row, ChainState before) async {
+    if (!_pb.authStore.isValid) return;
+    final step = await db.chain.byHash(convId, row.hash);
+    final users = step == null ? null : chainLineUsers(step);
+    if (users == null || chainLineText(row.kind, '', '') == null) return;
+    final id = chainLineId(convId, row.hash);
+    if (await db.messagesDao.getMessageByLocalId(id) != null) return;
+    final at = DateTime.fromMillisecondsSinceEpoch(
+        ((jsonDecode(row.body) as Map)['time'] as int) * 1000);
+    await db.messagesDao.upsertMessage(
+      MessagesTableCompanion.insert(
+        localId: id,
+        serverId: const Value(null),
+        conversationId: convId,
+        senderId: users.$1,
+        type: 'system',
+        encryptedBody: '',
+        iv: '',
+        status: const Value('sent'),
+        createdAt: at,
+        updatedAt: at,
+      ),
+    );
+    Future<String> name(String? u) async =>
+        (u == null ? null : (await db.usersDao.getUserById(u))?.displayName) ?? 'Someone';
+    final text = chainLineText(row.kind, await name(users.$1), users.$2 == null ? null : await name(users.$2));
+    if (text != null) bodyCache.put(id, text);
+    _invalidateCutoff(convId);
+  }
+
   /// Chats where both I and [userId] are current members.
   Future<List<String>> sharedConversationIds(String userId, String myId) async {
     final rows = await db
@@ -6853,6 +7156,16 @@ class MessageRepositoryImpl implements MessageRepository {
   Future<void> acceptRotations = Future.value();
 
   Future<void> _rotateAfterAccept(List<String> chats, String myId) async {
+    // Signal P5: groups with a chain start a new sender key instead.
+    final legacy = <String>[];
+    for (final c in chats) {
+      if (await _chainOn(c)) {
+        await senderKeys?.newSenderKey(c);
+      } else {
+        legacy.add(c);
+      }
+    }
+    chats = legacy;
     for (final convId in chats) {
       try {
         final conv = await db.conversationsDao.getConversationById(convId);
@@ -7502,6 +7815,8 @@ final messageRepositoryProvider = Provider<MessageRepository>((ref) {
     identity: ref.read(identityServiceProvider),
     sessions: ref.read(sessionServiceProvider),
     inbox: ref.read(envelopeInboxProvider),
+    chain: ref.read(groupChainServiceProvider),
+    senderKeys: ref.read(senderKeyServiceProvider),
   );
   FcmService.setRepository(repo);
   return repo;

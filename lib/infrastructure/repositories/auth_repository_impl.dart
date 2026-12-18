@@ -618,6 +618,7 @@ class AuthRepositoryImpl implements AuthRepository {
       'media_keys',
       'chat_floors',
       'backup_queue', // signal P3
+      'chain_steps', // signal P5
       ...SignalStore.tables,
     ]) {
       await db.customStatement('DELETE FROM $t');

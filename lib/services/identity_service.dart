@@ -214,6 +214,10 @@ class IdentityService {
   /// `last_fcm_token` and register the push token again (B4).
   Future<void> Function(String token)? onNewToken;
 
+  /// Signal P5 (§8): after this phone's own `reset` or `change` lands, a
+  /// `key_update` step goes into each group with a chain.
+  Future<void> Function()? onOwnKeysChanged;
+
   KbCrypto? _cryptoInstance;
   KbCrypto get crypto => _cryptoInstance ??= _cryptoFactory();
 
@@ -572,7 +576,15 @@ class IdentityService {
       key: 'id3_reset_pub_$uid',
       value: jsonEncode({'v': 1, 'pub': rk}),
     );
-    await _syncFriendsSafe();
+    await _syncFriendsSafe();    await _ownKeysChanged();
+  }
+
+  Future<void> _ownKeysChanged() async {
+    try {
+      await onOwnKeysChanged?.call();
+    } catch (e) {
+      debugPrint('[Identity] key updates in groups failed: $e');
+    }
   }
 
   /// §7 with the current key: the new reset public key, signed by the
@@ -586,6 +598,7 @@ class IdentityService {
     if (row == null || row['identity_key'] != local.publicKey) return false;
     await _publish('change', uid, local.publicKey, local, newResetPub,
         sign: (m) => crypto.resetSign(currentKey, uid, utf8.encode(m)));
+    await _ownKeysChanged();
     return true;
   }
 

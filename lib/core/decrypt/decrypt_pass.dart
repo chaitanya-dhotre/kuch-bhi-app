@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 
 import '../utils/chunk_ids.dart';
 import '../../data/local/database/app_database.dart';
+import '../../data/local/database/chain_store.dart';
 import '../../data/local/database/contact_key_store.dart';
 import '../../data/local/database/content_key_store.dart';
 import '../../data/local/database/tables/app_settings_table.dart';
@@ -77,6 +78,26 @@ class DecryptPass {
   /// Signal P1 (B5): the first run on a build that reads a new scheme moves
   /// that scheme's `failed` and `scheme_too_new` rows back to `pending`,
   /// once per scheme (setting `requeued_scheme_<n>`).
+  Future<List<String>> _chainLines(List<MessagesTableData> rows, int epochAtSchedule) async {
+    final out = <String>[];
+    for (final row in rows) {
+      final ref = chainLineRef(row.localId);
+      if (ref == null || bodyCache.get(row.localId) != null) continue;
+      final step = await _db.chain.byHash(ref.$1, ref.$2);
+      final users = step == null ? null : chainLineUsers(step);
+      if (users == null) continue;
+      final signer = (await _db.usersDao.getUserById(users.$1))?.displayName ?? 'Someone';
+      final sub = users.$2 == null
+          ? null
+          : (await _db.usersDao.getUserById(users.$2!))?.displayName ?? 'Someone';
+      final text = chainLineText(step!.kind, signer, sub);
+      if (text == null || !_stillValid(epochAtSchedule, 'chain line')) continue;
+      bodyCache.put(row.localId, text);
+      out.add(row.localId);
+    }
+    return out;
+  }
+
   Future<int> requeueNewSchemesOnce() async {
     var moved = 0;
     for (var n = 1; n <= kMaxReadableScheme; n++) {
@@ -234,6 +255,10 @@ class DecryptPass {
       bodyCache.put(row.localId, keyChangeLineTextFor(row.localId, name));
       rebuilt.add(row.localId);
     }
+    // Signal P5: chain lines are rebuilt from the stored step the same way
+    // (its own method: a closure here would carry the database into the
+    // isolate below).
+    rebuilt.addAll(await _chainLines(rows, epochAtSchedule));
     if (rebuilt.isNotEmpty) onApplied?.call(rebuilt);
 
     // 2. Filter + group by conversation; remember load-time states so the

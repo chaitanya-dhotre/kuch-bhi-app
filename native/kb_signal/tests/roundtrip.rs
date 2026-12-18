@@ -92,6 +92,18 @@ fn group_round_trip_and_codes() {
 }
 
 #[test]
+fn distribution_of_an_advanced_record_opens_only_later_messages() {
+    let k = ok(kb_sender_key_new, Out::default().field(b"alice00000000aa").field(&DIST));
+    let e1 = ok(kb_group_encrypt, Out::default().field(b"alice00000000aa").field(&DIST).field(&k[0]).field(b"before"));
+    let skdm = ok(kb_sender_key_dist, Out::default().field(b"alice00000000aa").field(&DIST).field(&e1[1])).remove(0);
+    let late = ok(kb_sender_key_take, Out::default().field(b"alice00000000aa").field(&DIST).field(&skdm)).remove(0);
+    let e2 = ok(kb_group_encrypt, Out::default().field(b"alice00000000aa").field(&DIST).field(&e1[1]).field(b"after"));
+    let d = ok(kb_group_decrypt, Out::default().field(b"alice00000000aa").field(&late).field(&e2[0]));
+    assert_eq!(d[0], b"after");
+    assert!(call(kb_group_decrypt, Out::default().field(b"alice00000000aa").field(&late).field(&e1[0])).is_err());
+}
+
+#[test]
 fn bad_input_is_minus_1() {
     // Missing fields, trailing fields, a truncated length, a wrong-length number.
     assert_eq!(call(kb_prekeys_new, Out::default()).unwrap_err(), BAD_INPUT);

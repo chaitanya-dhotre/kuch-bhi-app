@@ -38,6 +38,8 @@ import '../../../features/media/screens/media_docs_screen.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../mascot/capy.dart';
 import '../providers/group_admin_provider.dart';
+import '../../../services/app_config_service.dart' show p5RaisedProvider;
+import '../../../services/signal_providers.dart' show groupChainViewProvider, suspendedMembersProvider;
 
 /// Stable mutation-failure copy (R5, shared with the Requests page) — the
 /// string itself lives in app_strings as `kUpdateFailedCopy`.
@@ -428,6 +430,27 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
       ),
     ];
 
+    // Signal P5 (§9): the fork notice and the chain-check warnings.
+    final chainView = ref.watch(groupChainViewProvider(_cid)).valueOrNull;
+    if (chainView != null && chainView.state.fork) {
+      children.add(Padding(
+        padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
+        child: StatusBanner(message: kChainForkNotice),
+      ));
+    }
+    if (chainView != null && chainView.warnings.isNotEmpty) {
+      for (final e in chainView.warnings.entries) {
+        final who = active.where((m) => m.id == e.key).firstOrNull;
+        children.add(Padding(
+          padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
+          child: StatusBanner(
+            key: ValueKey('chain-warning-${e.key}'),
+            message: chainWarningText(_safeName(who?.displayName ?? ''), e.value),
+          ),
+        ));
+      }
+    }
+
     if (!membersError) {
       if (_rotatedFor case final name?) children.add(_keyRotatedCard(name));
       children.add(
@@ -786,7 +809,14 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
         '@${member.username.trim()}',
     ].join(', ');
 
-    final meta = isSelf ? 'You' : '@${member.username.trim()}';
+    // Signal P5 (D-7b): a forced key change this phone hasn't verified.
+    final suspended = !isSelf &&
+        (ref.watch(suspendedMembersProvider(_cid)).valueOrNull?.contains(member.id) ?? false);
+    final meta = isSelf
+        ? 'You'
+        : suspended
+        ? '$kSuspendedLabel · $kReaddAfterCheck'
+        : '@${member.username.trim()}';
 
     return Row(
       children: [
@@ -969,7 +999,11 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    pending ? 'Invite pending' : 'Declined',
+                    pending
+                        ? (ref.watch(p5RaisedProvider) ? kInvitedLabel : 'Invite pending')
+                        : invite.status == 'expired'
+                        ? kInviteExpiredLabel
+                        : 'Declined',
                     style: TextStyle(
                       fontSize: 13,
                       height: 1.38,

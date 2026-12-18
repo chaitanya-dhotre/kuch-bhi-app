@@ -220,6 +220,7 @@ class SignalStore {
     String distributionId,
     List<int> record, {
     bool isOwn = false,
+    int? at,
   }) async {
     final sealed = await _device.seal(record);
     // An update keeps created_at, msg_count and is_current.
@@ -228,7 +229,7 @@ class SignalStore {
       'sealed, created_at, is_own) VALUES (?, ?, ?, ?, ?, ?) '
       'ON CONFLICT (conversation, sender, distribution_id) '
       'DO UPDATE SET sealed = excluded.sealed',
-      [conversation, sender, distributionId, sealed, _now(), isOwn ? 1 : 0],
+      [conversation, sender, distributionId, sealed, at ?? _now(), isOwn ? 1 : 0],
     );
   }
 

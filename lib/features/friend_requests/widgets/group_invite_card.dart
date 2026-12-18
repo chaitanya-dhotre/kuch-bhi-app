@@ -33,7 +33,9 @@ class GroupInviteCard extends StatelessWidget {
         ? 'You were invited to join'
         : '${_displayName(inviterName)} invited you to join';
     final semanticInviter = inviterName.isEmpty ? 'Someone' : inviterName;
-    final semanticLabel = 'Group invite to $groupName, from $semanticInviter';
+    final members = groupInviteMembersLine(invite.memberNames);
+    final semanticLabel = 'Group invite to $groupName, from $semanticInviter'
+        '${members == null ? '' : ', $members'}';
     final disabled = locked || offline;
 
     return Semantics(
@@ -82,6 +84,17 @@ class GroupInviteCard extends StatelessWidget {
                               height: 1.385,
                             ),
                           ),
+                          if (members != null)
+                            Text(
+                              members,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: t.inkSoft,
+                                fontSize: 13,
+                                height: 1.385,
+                              ),
+                            ),
                         ],
                       ),
                     ),
@@ -174,6 +187,14 @@ class _GroupAvatar extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Signal P5 (§9 invites): who is in the group, from its chain.
+String? groupInviteMembersLine(List<String> names) {
+  final n = names.where((x) => x.trim().isNotEmpty).toList();
+  if (n.isEmpty) return null;
+  if (n.length <= 3) return 'Members: ${n.join(', ')}';
+  return 'Members: ${n.take(2).join(', ')} and ${n.length - 2} others';
 }
 
 String _groupName(String value) {

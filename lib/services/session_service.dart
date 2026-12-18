@@ -209,25 +209,51 @@ class SessionService {
     String conversationId, {
     required Future<bool> Function(InnerPayload p) commit,
   }) async {
+    final r = await openRaw<InnerPayload>(peer, envelope,
+        decode: (bytes) {
+          var expectId = recordId;
+          if (expectId == null) {
+            final m = jsonDecode(utf8.decode(bytes));
+            expectId = m is Map && m['id'] is String ? m['id'] as String : '';
+          }
+          return InnerPayload.decode(bytes,
+              expectId: expectId, expectChat: conversationId);
+        },
+        commit: (p, _) => commit(p));
+    return r.state == 'ready' ? SessionOpen.ok(r.value) : SessionOpen.not(r.state, r.reason);
+  }
+
+  /// Opens one scheme-2 envelope from [peer] and hands its payload, decoded
+  /// by [decode], to [commit] with the peer's identity key, in the same
+  /// transaction that saves the session (P5: `sender_key` envelopes use it).
+  /// [decode] throwing is `bad_payload`; [commit] returning false too.
+  Future<({String state, String? reason, T? value})> openRaw<T>(
+    String peer,
+    String envelope, {
+    required T Function(Uint8List payload) decode,
+    required Future<bool> Function(T value, Uint8List peerIdentity) commit,
+  }) async {
+    ({String state, String? reason, T? value}) not(String st, String r) =>
+        (state: st, reason: r, value: null);
     final pin = await db.contactKeys.get(peer);
     if (pin == null || !pin.hasIdentity) {
-      return const SessionOpen.not('pending', DecryptReason.untrustedIdentity);
+      return not('pending', DecryptReason.untrustedIdentity);
     }
     if (pin.idState == IdState.unconfirmed) {
-      return const SessionOpen.not('pending', DecryptReason.heldUnverified);
+      return not('pending', DecryptReason.heldUnverified);
     }
     final me = await identity.own();
     if (me == null) {
-      return const SessionOpen.not('pending', DecryptReason.noSession);
+      return not('pending', DecryptReason.noSession);
     }
     final List<int> bytes;
     try {
       bytes = base64.decode(envelope);
       if (bytes.length < 2 || (bytes[0] != 2 && bytes[0] != 3)) {
-        return const SessionOpen.not('failed', DecryptReason.badEnvelope);
+        return not('failed', DecryptReason.badEnvelope);
       }
     } catch (_) {
-      return const SessionOpen.not('failed', DecryptReason.badEnvelope);
+      return not('failed', DecryptReason.badEnvelope);
     }
     return slots.run(peer, () async {
       final session = await signal.getSession(peer);
@@ -259,41 +285,32 @@ class SessionService {
         );
       } on KbCryptoException catch (e) {
         return switch (e.code) {
-          KbCode.noSession =>
-            const SessionOpen.not('pending', DecryptReason.noSession),
-          KbCode.invalidPrekey =>
-            const SessionOpen.not('pending', DecryptReason.invalidPrekey),
+          KbCode.noSession => not('pending', DecryptReason.noSession),
+          KbCode.invalidPrekey => not('pending', DecryptReason.invalidPrekey),
           KbCode.untrustedIdentity =>
-            const SessionOpen.not('pending', DecryptReason.untrustedIdentity),
-          KbCode.duplicate =>
-            const SessionOpen.not('key_missing', DecryptReason.contentKeyLost),
-          _ => const SessionOpen.not('failed', DecryptReason.badEnvelope),
+            not('pending', DecryptReason.untrustedIdentity),
+          KbCode.duplicate => not('key_missing', DecryptReason.contentKeyLost),
+          _ => not('failed', DecryptReason.badEnvelope),
         };
       }
-      final InnerPayload p;
+      final T p;
       try {
-        var expectId = recordId;
-        if (expectId == null) {
-          final m = jsonDecode(utf8.decode(r.payload));
-          expectId = m is Map && m['id'] is String ? m['id'] as String : '';
-        }
-        p = InnerPayload.decode(r.payload,
-            expectId: expectId, expectChat: conversationId);
+        p = decode(r.payload);
       } catch (_) {
         // The session still moved on: keep it, so the next message opens.
         await db.transaction(() => signal.putSession(peer, r.session.bytes));
-        return const SessionOpen.not('failed', DecryptReason.badPayload);
+        return not('failed', DecryptReason.badPayload);
       }
       var taken = false;
       await db.transaction(() async {
         await signal.putSession(peer, r.session.bytes);
         final s = r.seen;
         if (s != null) await signal.addSeenBaseKey(s.kyberId, s.signedId, s.baseKey);
-        taken = await commit(p);
+        taken = await commit(p, r.peerIdentity);
       });
       return taken
-          ? SessionOpen.ok(p)
-          : const SessionOpen.not('failed', DecryptReason.badPayload);
+          ? (state: 'ready', reason: null, value: p)
+          : not('failed', DecryptReason.badPayload);
     });
   }
 
@@ -336,9 +353,14 @@ class SessionService {
     final row = await db.messagesDao.getMessageByServerId(id);
     if (row == null || row.senderId != me || row.conversationId != chat) return;
     final conv = await db.conversationsDao.getConversationById(chat);
-    if (conv?.type != 'direct') return; // groups: P5
-    final members = await db.conversationsDao.getMembersForConversation(chat);
-    if (!members.any((m) => m.userId == env.sender)) return;
+    if (conv?.type == 'group') {
+      // P5: a current member who was a member at that message's head.
+      final ok = groupResendAllowed;
+      if (ok == null || !await ok(chat, env.sender, row)) return;
+    } else {
+      final members = await db.conversationsDao.getMembersForConversation(chat);
+      if (!members.any((m) => m.userId == env.sender)) return;
+    }
     final ck = await keys.get(id);
     if (ck == null) return;
     final media = await keys.mediaForMessage(id);
@@ -385,7 +407,7 @@ class SessionService {
       if (row == null ||
           row.senderId != env.sender ||
           row.conversationId != p.chat ||
-          row.scheme != 2 ||
+          (row.scheme != 2 && row.scheme != 3) ||
           row.decryptState == 'ready') {
         return false;
       }
@@ -396,6 +418,10 @@ class SessionService {
     });
     return r.state == 'ready';
   }
+
+  /// Signal P5: whether [requester] may get group message [row] again.
+  Future<bool> Function(String chat, String requester, MessagesTableData row)?
+      groupResendAllowed;
 
   /// A row a resend just made ready: the decrypt pass reads its body.
   void Function(String localId)? readyAfterResend;
