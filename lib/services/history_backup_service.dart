@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pocketbase/pocketbase.dart';
 
 import '../core/crypto/kb_crypto.dart';
+import '../core/crypto/legacy_crypto.dart';
 import '../core/decrypt/decrypt_pass.dart';
 import '../core/decrypt/device_key_store.dart';
 import '../core/network/pocketbase_client.dart';
@@ -17,6 +18,7 @@ import '../data/local/database/backup_queue_store.dart';
 import '../data/local/database/content_key_store.dart';
 import '../data/local/secure_storage/secure_storage_service.dart';
 import 'encryption_service.dart';
+import 'signal_providers.dart';
 
 /// Settings (signal-protocol.md P3). All are wiped at sign-out like every
 /// other setting; the backup public key and epoch live in the `id3_` slot.
@@ -194,6 +196,7 @@ class HistoryBackupService {
     this.onKeysRestored,
     this.serverKeysOf,
     this.serverIdentitiesOf,
+    this.onLegacyState,
   })  : queue = BackupQueueStore(db, device),
         keys = ContentKeyStore(db, device),
         _cryptoFactory = crypto ?? KbCrypto.new,
@@ -213,14 +216,19 @@ class HistoryBackupService {
   /// provider drops `EncryptionService`'s in-memory copy).
   final void Function()? onKeysRestored;
 
-  /// The server's current `users.public_key` of each id, for restoring
-  /// verified pins (§6 step 3). Null or a failure: the local users table.
+  /// The server's frozen old key (`key_bundles.legacy_pub`) of each id, for
+  /// restoring verified pins (§6 step 3). Null or a failure: the local users
+  /// table.
   final Future<Map<String, String>> Function(List<String> ids)? serverKeysOf;
 
   /// Signal P4: each friend's current `key_bundles.identity_key`, so a
   /// restored identity pin keeps "verified" only while it still matches.
   final Future<Map<String, String>> Function(List<String> ids)?
   serverIdentitiesOf;
+
+  /// Signal P6 (§10): `uploaded` once the first upload (legacy entries
+  /// included) is done, or `backup_off`; written to `key_bundles`.
+  final Future<void> Function(String state)? onLegacyState;
 
   Timer? _timer;
   Future<bool>? _running;
@@ -487,7 +495,10 @@ class HistoryBackupService {
 
   Future<bool> _upload() async {
     try {
-      if (!await isOn()) return true;
+      if (!await isOn()) {
+        await onLegacyState?.call('backup_off');
+        return true;
+      }
       final uid = await _uid();
       var s = await slot();
       if (uid == null || s == null) return false;
@@ -529,6 +540,7 @@ class HistoryBackupService {
       if (await db.settingsDao.getSetting(kHistoryFirstUploadDone) == null) {
         await db.settingsDao.setSetting(kHistoryFirstUploadDone, 'true');
       }
+      await onLegacyState?.call('uploaded');
       for (final old in await _oldEpochs()) {
         await _deleteEpoch(uid, old);
         final left = (await _oldEpochs())..remove(old);
@@ -603,6 +615,16 @@ class HistoryBackupService {
     await db.settingsDao.setSetting(kHistoryBackupOn, 'false');
     await db.settingsDao.deleteSetting(_kOldEpochs);
     await queue.clear();
+    await onLegacyState?.call('backup_off');
+  }
+
+  /// Signal P6: true when the old key may go. Backup off: nothing to wait
+  /// for (Goals: pre-switch history is lost on a new phone). Backup on: an
+  /// upload that empties the queue, with the first upload done.
+  Future<bool> legacyKeysSaved() async {
+    if (!await isOn()) return true;
+    return await upload() &&
+        await db.settingsDao.getSetting(kHistoryFirstUploadDone) != null;
   }
 
   /// On again: a new epoch with everything.
@@ -696,7 +718,12 @@ class HistoryBackupService {
           }
         case 'legacy':
           final v = e['ver'] as int;
-          if (v > 0) groupKeys['group_key_${e['chat']}_$v'] = e['k'] as String;
+          final k = e['k'] as String;
+          // Signal P6: 1:1 chat keys come back too, so pre-switch 1:1
+          // history reads after the old key is deleted.
+          groupKeys[v > 0
+              ? 'group_key_${e['chat']}_$v'
+              : LegacyCrypto.restoredChatKeySlot(e['chat'] as String, k)] = k;
       }
     }
 
@@ -832,17 +859,21 @@ final historyBackupServiceProvider = Provider<HistoryBackupService>((ref) {
     server: PbBackupServer(client),
     onKeysRestored: () =>
         ref.read(encryptionServiceProvider).clearAllGroupKeyCache(),
+    onLegacyState: (state) =>
+        ref.read(identityServiceProvider).writeLegacyState(state),
     serverIdentitiesOf: (ids) async => {
       for (final r in await client.pb.collection('key_bundles').getFullList(
           filter: ids.map((i) => 'user = "$i"').join(' || '),
           fields: 'user,identity_key'))
         r.getStringValue('user'): r.getStringValue('identity_key'),
     },
+    // The frozen old key (§4): `users.public_key` can be rewritten by its
+    // owner, so a restored old pin is checked against `legacy_pub`.
     serverKeysOf: (ids) async => {
-      for (final r in await client.pb.collection('users').getFullList(
-          filter: ids.map((i) => 'id = "$i"').join(' || '),
-          fields: 'id,public_key'))
-        r.id: r.getStringValue('public_key'),
+      for (final r in await client.pb.collection('key_bundles').getFullList(
+          filter: ids.map((i) => 'user = "$i"').join(' || '),
+          fields: 'user,legacy_pub'))
+        r.getStringValue('user'): r.getStringValue('legacy_pub'),
     },
   );
   ref.onDispose(s.stop);

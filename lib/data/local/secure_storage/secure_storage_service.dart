@@ -257,9 +257,19 @@ class SecureStorageService {
   /// Drops THIS user's stored keypair (account-mismatch guard). Never
   /// touches the legacy global slot — that belongs to whichever account
   /// still has to be migrated.
-  Future<void> deleteKeyPair() async {
+  ///
+  /// [includeGlobalCopy] (signal P6, old key deleted for good): also drops
+  /// the pre-scoping global slot when it holds this same key pair.
+  Future<void> deleteKeyPair({bool includeGlobalCopy = false}) async {
     final sk1 = await _scoped(_keyPrivateKey);
     final sk2 = await _scoped(_keyLocalPublicKey);
+    if (includeGlobalCopy && sk2 != null) {
+      final mine = await read(key: sk2);
+      if (mine != null && mine == await getLegacyLocalPublicKey()) {
+        await delete(key: _keyPrivateKey);
+        await delete(key: _keyLocalPublicKey);
+      }
+    }
     if (sk1 != null) await delete(key: sk1);
     if (sk2 != null) await delete(key: sk2);
   }

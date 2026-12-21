@@ -24,6 +24,25 @@ const kMaxMinVersionSetting = 'max_min_version_code';
 const kUpdateTextSetting = 'app_config_update_text';
 const kLastAppVersionSetting = 'last_app_version';
 
+/// Signal P6 (§10): `app_config.legacy_delete_after` as last read (ISO).
+/// Kept once seen: a later empty value doesn't undo it.
+const kLegacyDeleteAfterSetting = 'legacy_delete_after';
+
+/// Test builds only (P6 exit check): the dart-define
+/// `KB_TEST_LEGACY_DELETE_AFTER`, an ISO date, acts as that phone's legacy
+/// deletion date. Empty in every build handed to friends.
+const kTestLegacyDeleteAfter =
+    String.fromEnvironment('KB_TEST_LEGACY_DELETE_AFTER');
+
+/// Signal P6: [AppConfigService.legacyDatePassed] from the stored setting,
+/// for code that has the database but not the service.
+Future<bool> legacyDatePassedIn(AppDatabase db) async {
+  final at = DateTime.tryParse(kTestLegacyDeleteAfter) ??
+      DateTime.tryParse(
+          await db.settingsDao.getSetting(kLegacyDeleteAfterSetting) ?? '');
+  return at != null && !DateTime.now().isBefore(at);
+}
+
 /// The version gate (signal-protocol.md §2 "Which scheme a phone writes",
 /// §10). Reads the one `app_config` row, keeps the HIGHEST
 /// `min_version_code` ever read (a server that later serves a lower value
@@ -58,6 +77,7 @@ class AppConfigService extends ChangeNotifier {
   int? _min;
   String _updateText = '';
   int? _build;
+  DateTime? _legacyDeleteAfter;
   DateTime? _fetchedAt;
   bool _loaded = false;
   Future<void>? _refreshing;
@@ -66,6 +86,14 @@ class AppConfigService extends ChangeNotifier {
   int? get minVersionCode => _min;
   String get updateText => _updateText;
   bool get everRead => _min != null;
+
+  /// Signal P6 (§10): the legacy deletion date has passed. The old key is
+  /// then deleted, the forgot-PIN and new-phone checks use the reset key,
+  /// and nothing writes `users.public_key`.
+  bool get legacyDatePassed {
+    final at = _legacyDeleteAfter;
+    return at != null && !_now().isBefore(at);
+  }
 
   /// True when this build is below the highest gate seen. Never read →
   /// false (the drain holds sends until the first read instead).
@@ -81,6 +109,9 @@ class AppConfigService extends ChangeNotifier {
     if (stored != null && (_min == null || stored > _min!)) _min = stored;
     _updateText =
         await _db.settingsDao.getSetting(kUpdateTextSetting) ?? _updateText;
+    _legacyDeleteAfter ??= DateTime.tryParse(kTestLegacyDeleteAfter) ??
+        DateTime.tryParse(
+            await _db.settingsDao.getSetting(kLegacyDeleteAfterSetting) ?? '');
     _loaded = true;
     notifyListeners();
   }
@@ -128,6 +159,12 @@ class AppConfigService extends ChangeNotifier {
       if (_min == null || served > _min!) {
         _min = served;
         await _db.settingsDao.setSetting(kMaxMinVersionSetting, '$served');
+      }
+      final legacy = row.getStringValue('legacy_delete_after');
+      final at = DateTime.tryParse(legacy);
+      if (at != null && kTestLegacyDeleteAfter.isEmpty) {
+        _legacyDeleteAfter = at;
+        await _db.settingsDao.setSetting(kLegacyDeleteAfterSetting, legacy);
       }
       notifyListeners();
     } catch (e) {

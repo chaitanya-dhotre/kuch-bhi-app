@@ -98,6 +98,9 @@ abstract interface class IdentityServer {
 
   /// Realtime: [onRow] for every created or updated row. Returns a cancel.
   Future<void Function()> subscribe(void Function(Map<String, dynamic>) onRow);
+
+  /// Signal P6: blanks the owner's old-key backup on `users`.
+  Future<void> blankKeyBackup(String uid);
 }
 
 class PbIdentityServer implements IdentityServer {
@@ -141,6 +144,10 @@ class PbIdentityServer implements IdentityServer {
       _pb.collection('key_bundles').update(rowId, body: fields);
 
   @override
+  Future<void> blankKeyBackup(String uid) => _pb.collection('users').update(
+      uid, body: {'private_key_encrypted': '', 'private_key_salt': ''});
+
+  @override
   Future<void Function()> subscribe(
     void Function(Map<String, dynamic>) onRow,
   ) async {
@@ -179,6 +186,8 @@ class _Checker implements ProofChecker {
 const kOwnPrekeysSetting = 'own_prekeys'; // what this phone last published
 const kOwnPrekeysTamperedSetting = 'own_prekeys_tampered';
 const kNewPhoneSetting = 'identity_new_phone'; // sign-in on a new phone
+const kLegacyStateSetting = 'legacy_state_sent'; // P6: last value written
+const kOldKeyDeletedSetting = 'legacy_old_key_deleted'; // P6: user id
 
 /// Signal P4, §8 and §10: this phone's identity key and prekeys, its
 /// publishes through `/api/kb/identity`, the owner's self-check, and the
@@ -621,6 +630,62 @@ class IdentityService {
     } catch (_) {
       return false;
     }
+  }
+
+  // ── Signal P6: legacy cleanup (§10) ──────────────────────────────
+
+  /// Writes `key_bundles.legacy_state` ([state] is `uploaded` or
+  /// `backup_off`) with the time, once per value. The operator sets the
+  /// legacy deletion date from these. Quiet on failure: the next call
+  /// tries again.
+  Future<void> writeLegacyState(String state) async {
+    final uid = await _uid();
+    if (uid == null) return;
+    if (await db.settingsDao.getSetting(kLegacyStateSetting) == '$uid|$state') {
+      return;
+    }
+    try {
+      final row = await server.own(uid);
+      // Before the P6 migration is live the field doesn't exist, and the
+      // server drops unknown fields with a 200: write once it does.
+      if (row == null || !row.containsKey('legacy_state')) return;
+      await server.updatePrekeys(row['id'] as String, {
+        'legacy_state': state,
+        'legacy_state_at': DateTime.fromMillisecondsSinceEpoch(_now(),
+                isUtc: true)
+            .toIso8601String(),
+      });
+      await db.settingsDao.setSetting(kLegacyStateSetting, '$uid|$state');
+    } catch (e) {
+      debugPrint('[Identity] legacy_state write failed: $e');
+    }
+  }
+
+  /// After the legacy deletion date: blanks this account's key backup on
+  /// the server, then deletes the old X25519 key from this phone. While the
+  /// old key is still here it waits for [keysSaved] (the pre-switch chat
+  /// and group keys are in the vault and in the history backup, or backup
+  /// is off). False means try again at the next start.
+  Future<bool> deleteOldKey(Future<bool> Function() keysSaved) async {
+    final uid = await _uid();
+    if (uid == null) return false;
+    if (await db.settingsDao.getSetting(kOldKeyDeletedSetting) == uid) {
+      return true;
+    }
+    if (await storage.getPrivateKey() != null && !await keysSaved()) {
+      return false;
+    }
+    try {
+      // Server first: a blank that fails keeps the key, so it is retried.
+      await server.blankKeyBackup(uid);
+    } catch (e) {
+      debugPrint('[Identity] key backup blank failed: $e');
+      return false;
+    }
+    await storage.deleteKeyPair(includeGlobalCopy: true);
+    await db.settingsDao.setSetting(kOldKeyDeletedSetting, uid);
+    debugPrint('[Identity] old key deleted (legacy deletion date)');
+    return true;
   }
 
   /// Start fresh (P4 open items): the next forced window publishes a new

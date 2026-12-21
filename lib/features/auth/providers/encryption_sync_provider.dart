@@ -6,8 +6,10 @@ import '../../../data/local/database/app_database.dart';
 import '../../../data/local/database/contact_key_store.dart'
     show kOwnKeyMismatchSetting;
 import '../../../infrastructure/offline/connectivity_signal.dart';
+import '../../../services/app_config_service.dart';
 import '../../../services/encryption_service.dart';
 import '../../../services/history_backup_service.dart';
+import '../../../services/signal_providers.dart';
 import 'auth_provider.dart';
 
 enum EncryptionSyncStatus {
@@ -42,6 +44,20 @@ final encryptionSyncProvider = FutureProvider<EncryptionSyncStatus>((ref) async 
 
   // 1. Check local key
   final hasLocal = await enc.hasLocalPrivateKey();
+  if (!hasLocal && await _legacyDatePassed(ref)) {
+    // Signal P6 (decision 2026-12-20): no old key is normal now. The
+    // identity key means set up; an account with a reset key on the server
+    // restores with its recovery key; only a new account sets one up.
+    if (await enc.hasIdentityKey()) return EncryptionSyncStatus.keyOk;
+    try {
+      final row = await ref.read(identityServiceProvider).server.own(user.id);
+      return ((row?['reset_key'] as String?) ?? '').isEmpty
+          ? EncryptionSyncStatus.needsSetup
+          : EncryptionSyncStatus.needsRestore;
+    } catch (_) {
+      return EncryptionSyncStatus.needsRestore; // writes nothing (K3)
+    }
+  }
   if (!hasLocal) {
     // Reinstall or keyless new account. Unknown is not "no backup" (K3):
     // keep the splash up and re-check through a blip. If the server never
@@ -108,6 +124,19 @@ final encryptionSyncProvider = FutureProvider<EncryptionSyncStatus>((ref) async 
   if (hasBackup || !await setupDue()) return EncryptionSyncStatus.keyOk;
   return EncryptionSyncStatus.needsSetup;
 });
+
+/// Signal P6: the legacy deletion date has passed. A phone with no old key
+/// reads the server first, since a new phone has no stored date yet.
+Future<bool> _legacyDatePassed(Ref ref) async {
+  try {
+    final cfg = ref.read(appConfigProvider);
+    await cfg.load();
+    if (!cfg.legacyDatePassed) await cfg.refresh();
+    return cfg.legacyDatePassed;
+  } catch (_) {
+    return false; // no server in widget tests
+  }
+}
 
 /// Re-runs [encryptionSyncProvider] after an offline→online transition when
 /// [shouldReroute] answers true (null = server still unreachable). Retries

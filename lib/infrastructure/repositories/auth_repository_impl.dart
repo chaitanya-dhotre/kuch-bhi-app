@@ -24,7 +24,7 @@ import '../../data/local/secure_storage/secure_storage_service.dart';
 import '../../domain/entities/user.dart';
 import '../../domain/repositories/auth_repository.dart';
 import '../media/media_blob_store.dart' show wipeMediaCache;
-import '../../services/app_config_service.dart' show kMaxMinVersionSetting;
+import '../../services/app_config_service.dart' show kLegacyDeleteAfterSetting, kMaxMinVersionSetting, legacyDatePassedIn;
 import '../../services/encryption_service.dart';
 import '../../services/history_backup_service.dart';
 import '../../features/chat/voice_draft_store.dart';
@@ -603,11 +603,18 @@ class AuthRepositoryImpl implements AuthRepository {
     // Signal P1 (§2): the highest gate seen survives sign-out, so a server
     // that later serves a lower value can't move any chat back.
     final maxGate = await db.settingsDao.getSetting(kMaxMinVersionSetting);
+    // Signal P6: so is the legacy deletion date (the routing reads it
+    // before the next sign-in's first refresh).
+    final legacyDate =
+        await db.settingsDao.getSetting(kLegacyDeleteAfterSetting);
     for (final table in db.allTables) {
       await db.delete(table).go();
     }
     if (maxGate != null) {
       await db.settingsDao.setSetting(kMaxMinVersionSetting, maxGate);
+    }
+    if (legacyDate != null) {
+      await db.settingsDao.setSetting(kLegacyDeleteAfterSetting, legacyDate);
     }
     // Signal P5 (D5): the sender keys held here are gone; after the next
     // sign-in, ask each group for new ones.
@@ -706,6 +713,9 @@ class AuthRepositoryImpl implements AuthRepository {
     final userId = await db.settingsDao
         .getSetting(AppSettingsKeys.currentUserId);
     if (userId == null || userId.isEmpty) return;
+    // Signal P6: nothing writes `users.public_key` after the legacy deletion
+    // date (`keepOwnKey` comes through here too).
+    if (await legacyDatePassedIn(db)) return;
     await _pb.collection('users')
         .update(userId, body: {'public_key': publicKeyBase64});
   }
@@ -822,6 +832,9 @@ class AuthRepositoryImpl implements AuthRepository {
   Future<void> _initEncryptionKeys(String userId,
       {bool newAccount = false}) async {
     try {
+      // Signal P6: after the legacy deletion date there is no old key to
+      // adopt, check, make or publish.
+      if (await legacyDatePassedIn(db)) return;
       final enc = EncryptionService(storage, pbClient);
 
       // One-time migration: claim the pre-scoping GLOBAL keypair — but only

@@ -20,6 +20,7 @@ import '../../../data/local/database/app_database.dart';
 import '../../../domain/repositories/message_repository.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart';
+import '../../../services/app_config_service.dart';
 import '../../../services/encryption_service.dart';
 import '../../../services/history_backup_service.dart';
 import '../../../services/signal_providers.dart';
@@ -470,8 +471,10 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
 
     // backupOrCreateKey writes nothing when another phone backed up first;
     // then the router re-routes and nothing should claim a saved key.
+    // Signal P6: after the legacy deletion date no old key is made at all.
     final saved = widget.mode != BackupPinMode.setup ||
         _isStartingFresh ||
+        _legacyDatePassed() ||
         await enc.hasLocalPrivateKey();
     // D-22: the key is no longer offered to the password manager.
     TextInput.finishAutofillContext(shouldSave: false);
@@ -592,6 +595,16 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
         setState(() => _cardError = kUnsupportedBackupCopy);
       case RestoreResult.restored:
         break;
+    }
+  }
+
+  /// Signal P6: the legacy deletion date has passed (false where the app
+  /// config can't be built, as in widget tests without a server).
+  bool _legacyDatePassed() {
+    try {
+      return ref.read(appConfigProvider).legacyDatePassed;
+    } catch (_) {
+      return false;
     }
   }
 

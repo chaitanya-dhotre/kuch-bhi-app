@@ -20,7 +20,6 @@ import '../../../core/widgets/photo_picker_badge.dart';
 import '../../../features/home/screens/add_friend_screen.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../../data/local/database/app_database.dart';
-import '../../../data/local/secure_storage/secure_storage_service.dart';
 import '../../../domain/entities/conversation.dart';
 import '../../../core/constants/app_strings.dart';
 import '../../../domain/entities/friendship.dart';
@@ -30,10 +29,8 @@ import '../../../features/home/providers/friends_provider.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart'
     show messageRepositoryProvider;
 import '../../../infrastructure/services/group_create_service.dart';
-import '../../../services/encryption_service.dart';
 import '../../../services/signal_providers.dart';
 import '../../chat/message_offline_policy.dart';
-import '../member_key_missing_error.dart';
 
 class CreateGroupScreen extends ConsumerStatefulWidget {
   const CreateGroupScreen({super.key});
@@ -101,27 +98,14 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
       final myId      = auth.user.id;
       final groupService = ref.read(groupCreateServiceProvider);
       final db        = ref.read(appDatabaseProvider);
-      final encryption = ref.read(encryptionServiceProvider);
 
       final selectedFriends = allFriends
           .where((f) => _selectedIds.contains(f.friend.id))
           .toList();
-      final allMemberIds = [myId, ...selectedFriends.map((f) => f.friend.id)];
 
-      // Signal P5 (§9): after the raise a group starts with its creator
-      // only, then sends a signed offer to each chosen friend.
+      // Signal P5 (§9): a group starts with its creator only, then sends a
+      // signed offer to each chosen friend. P6: the group-key path is gone.
       final chain = ref.read(groupChainServiceProvider);
-      final withChain = chain.raised;
-
-      // A group without a key for one member is unrecoverable until another
-      // rotation happens. Validate every public key before creating any
-      // server rows, so a transient/missing key cannot leave an orphan group.
-      for (final memberId in withChain ? const <String>[] : allMemberIds) {
-        final user = await groupService.getUserRecord(memberId);
-        if (user.getStringValue('public_key').isEmpty) {
-          throw MemberKeyMissingError(memberId);
-        }
-      }
 
       // ── a) Create conversation on PocketBase ──────────────────
       final Map<String, dynamic> convBody = {
@@ -139,7 +123,7 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
       final convId = conv.id;
       createdConversationId = convId;
 
-      if (withChain) {
+      {
         await chain.create(convId);
         final mine = await groupService.memberRecord(convId, myId);
         final iconField = conv.getStringValue('icon');
@@ -193,198 +177,6 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
         }
         return;
       }
-
-      // ── b) Add creator as admin ───────────────────────────────
-      final myMemberRecord = await groupService.createMemberRecord({
-        'conversation_id': convId,
-        'user_id':         myId,
-        'role':            'admin',
-      });
-
-      // ── c) Add selected friends as members ────────────────────
-      final memberRecords = await groupService.addMembers(
-        conversationId: convId,
-        memberIds: selectedFriends.map((f) => f.friend.id).toList(),
-      );
-
-      // Save memberships locally in Drift
-      await db.conversationsDao.upsertMember(
-        ConversationMembersTableCompanion.insert(
-          id:             myMemberRecord.id,
-          conversationId: convId,
-          userId:         myId,
-          role:           const Value('admin'),
-          joinedAt:       DateTime.tryParse(
-                myMemberRecord.getStringValue('joined_at')) ??
-              DateTime.tryParse(myMemberRecord.created) ??
-              DateTime.now(),
-        ),
-      );
-
-      for (final rec in memberRecords) {
-        await db.conversationsDao.upsertMember(
-          ConversationMembersTableCompanion.insert(
-            id:             rec.id,
-            conversationId: convId,
-            userId:         rec.getStringValue('user_id'),
-            role:           const Value('member'),
-            joinedAt:       DateTime.tryParse(
-                  rec.getStringValue('joined_at')) ??
-                DateTime.tryParse(rec.created) ??
-                DateTime.now(),
-          ),
-        );
-      }
-
-      // ── d) Generate and distribute group key ──────────────────
-      final groupKey  = encryption.generateGroupKey();
-      for (final memberId in allMemberIds) {
-        String? publicKey;
-        try {
-          final r = await groupService.getUserRecord(memberId);
-          publicKey = r.getStringValue('public_key');
-          if (publicKey.isNotEmpty) {
-            await db.usersDao.upsertUser(UsersTableCompanion.insert(
-              id:          r.id,
-              displayName: r.getStringValue('display_name'),
-              username:    r.getStringValue('username'),
-              email:       Value(r.getStringValue('email')),
-              avatarUrl:   Value(r.getStringValue('avatar').isEmpty ? null : '${groupService.baseUrl}/api/files/users/${r.id}/${r.getStringValue('avatar')}'),
-              friendCode:  r.getStringValue('friend_code'),
-              publicKey:   Value(publicKey),
-              createdAt:   DateTime.tryParse(r.created) ?? DateTime.now(),
-              updatedAt:   DateTime.now(),
-            ));
-          }
-        } catch (e) {
-          debugPrint('[Group] Could not fetch public key for $memberId: $e');
-        }
-
-        if (publicKey == null || publicKey.isEmpty) {
-          throw MemberKeyMissingError(memberId);
-        }
-
-        // F3 C1: wrap to my own local key and to each friend's pin. A friend
-        // whose security code changed is skipped; an admin's Accept gives
-        // them the key later (catch-up wrap).
-        var wrapKey = publicKey;
-        if (memberId == myId) {
-          final local =
-              await ref.read(secureStorageProvider).getLocalPublicKey();
-          if (local != null && local.isNotEmpty) wrapKey = local;
-        } else {
-          final pin = await db.contactKeys.get(memberId);
-          if (pin != null && pin.isPending) continue;
-          if (pin != null) wrapKey = pin.key;
-        }
-
-        final encryptedKey = await encryption.encryptGroupKeyForMember(
-          groupKey,
-          wrapKey,
-          convId,
-        );
-
-        await groupService.createGroupKey({
-          'conversation_id':      convId,
-          'user_id':              memberId,
-          'encrypted_key':        encryptedKey,
-          'encrypted_by_user_id': myId,
-          'key_version':          1,
-        });
-      }
-
-      // Cache own group key. C: saveGroupKey = disk + process-memory
-      // write-through (raw storage.write would leave the RAM map stale).
-      await encryption.saveGroupKey(convId, groupKey);
-      await encryption.saveGroupKey(convId, groupKey, version: 1);
-
-      // ── e) Build icon URL ─────────────────────────────────────
-      final iconField = conv.getStringValue('icon');
-      final iconUrl   = iconField.isEmpty
-          ? null
-          : '${groupService.baseUrl}/api/files/conversations/$convId/$iconField';
-
-      // ── f) Sync conversation to Drift ─────────────────────────
-      final now = DateTime.now();
-      await db.conversationsDao.upsertConversation(
-        ConversationsTableCompanion.insert(
-          id:          convId,
-          type:        'group',
-          name:        Value(groupName),
-          iconUrl:     Value(iconUrl),
-          createdById: myId,
-          onlyAdminsCanMessage: Value(false),
-          createdAt:   DateTime.tryParse(conv.created) ?? now,
-          updatedAt:   now,
-        ),
-      );
-
-      await db.conversationsDao.upsertMember(
-        ConversationMembersTableCompanion.insert(
-          id:             myMemberRecord.id,
-          conversationId: convId,
-          userId:         myId,
-          role:           Value('admin'),
-          joinedAt:       DateTime.tryParse(
-                myMemberRecord.getStringValue('joined_at')) ??
-              DateTime.tryParse(myMemberRecord.created) ??
-              now,
-        ),
-      );
-
-      for (int i = 0; i < selectedFriends.length; i++) {
-        final f   = selectedFriends[i];
-        final rec = memberRecords[i];
-        await db.conversationsDao.upsertMember(
-          ConversationMembersTableCompanion.insert(
-            id:             rec.id,
-            conversationId: convId,
-            userId:         f.friend.id,
-            role:           Value('member'),
-            joinedAt:       DateTime.tryParse(
-                  rec.getStringValue('joined_at')) ??
-                DateTime.tryParse(rec.created) ??
-                now,
-          ),
-        );
-      }
-
-      // ── f) Build Conversation entity and navigate to ChatScreen ─────────────────────────────
-      final groupConv = Conversation(
-        id:        convId,
-        type:      'group',
-        name:      groupName,
-        iconUrl:   iconUrl,
-        otherUser: null,
-      );
-
-      // Drop a "Group created by <my name>" bubble at the head of the
-      // timeline so members see narrative context when they open the chat.
-      // (Encryption needs the group_key_STORED_ABOVE; local cache row is
-      // already visible immediately on this device via the SSE round-trip.)
-      try {
-        final myUser = await groupService.getUserRecord(myId);
-        final myName = myUser.getStringValue('display_name').isNotEmpty
-            ? myUser.getStringValue('display_name')
-            : (myUser.getStringValue('username').isNotEmpty
-                ? '@${myUser.getStringValue('username')}'
-                : 'You');
-        // Signal P1 (§2): queued through the outbox like any system line,
-        // so it gets a content key and follows the scheme rule.
-        await ref
-            .read(messageRepositoryProvider)
-            .postGroupCreatedLine(convId, '$myName created the group "$groupName"');
-      } catch (e) {
-        debugPrint('[Group] create-group system message emit failed: $e');
-      }
-
-      if (context.mounted) {
-        creationCommitted = true;
-        Navigator.of(context).pushAndRemoveUntil(
-          MaterialPageRoute(builder: (_) => ChatScreen(conversation: groupConv)),
-          (route) => route.isFirst,
-        );
-      }
     } catch (e) {
       if (createdConversationId != null && !creationCommitted) {
         // Conversation/member/key creation is multi-request on PocketBase.
@@ -410,12 +202,8 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
       debugPrint('[Group] create error: $e');
       if (mounted) {
         setState(() {
-          _error = e is MemberKeyMissingError
-              ? '${_memberDisplayName(e.memberId, allFriends)} can\'t be '
-                  'added yet. They need to open Kuch Bhi once to set up '
-                  'encryption.'
-              : "Couldn't create the group. Check your connection and "
-                  'try again.';
+          _error = "Couldn't create the group. Check your connection and "
+              'try again.';
         });
       }
     } finally {
@@ -424,28 +212,6 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
   }
 
   // ── Build ─────────────────────────────────────────────────────
-
-  /// Maps the id on a [MemberKeyMissingError] back to a NAME (J3). A raw id
-  /// must never reach user-visible text, so every path falls back to a name
-  /// or a placeholder — never [memberId].
-  String _memberDisplayName(String memberId, List<Friendship> friends) {
-    for (final f in friends) {
-      if (f.friend.id == memberId) {
-        final name = f.friend.displayName.trim();
-        if (name.isNotEmpty) return name;
-        final handle = f.friend.username.trim();
-        if (handle.isNotEmpty) return '@$handle';
-        return 'Unknown';
-      }
-    }
-    final auth = ref.read(authProvider).valueOrNull;
-    if (auth is AuthAuthenticated && auth.user.id == memberId) {
-      final name = auth.user.displayName.trim();
-      if (name.isNotEmpty) return name;
-      return 'You';
-    }
-    return 'Unknown';
-  }
 
   void _openAddFriend() => showAddFriendSheet(context, ref);
 

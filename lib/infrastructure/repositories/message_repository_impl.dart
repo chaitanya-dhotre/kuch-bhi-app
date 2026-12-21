@@ -23,7 +23,6 @@ import '../../core/network/pocketbase_client.dart';
 import '../../core/utils/format_utils.dart';
 import '../../core/utils/group_visibility.dart';
 import '../../core/utils/jpeg_without_exif.dart';
-import '../../core/utils/key_gap.dart';
 import '../../core/utils/op_id.dart';
 import '../../core/utils/realtime_gate.dart';
 import '../../core/utils/serial_per_key.dart';
@@ -50,6 +49,7 @@ import '../ingest/ingest_batch.dart';
 import '../ingest/ingest_boundary.dart';
 import '../../services/app_config_service.dart';
 import '../../services/encryption_service.dart';
+import '../../services/history_backup_service.dart';
 import '../../services/envelope_inbox.dart';
 import '../../services/envelope_queue.dart';
 import '../../services/identity_service.dart';
@@ -437,11 +437,41 @@ class MessageRepositoryImpl implements MessageRepository {
       if (cfg != null && _pb.authStore.isValid) {
         await cfg.refresh();
         await cfg.writeAppVersion();
+        if (cfg.legacyDatePassed) await _deleteOldKeyAfterDate();
       }
       if (_pb.authStore.isValid) await signalP4Start();
     } catch (e) {
       debugPrint('[Signal] start step failed: $e');
     }
+  }
+
+  /// Signal P6: true once the pre-switch keys are safe in the history
+  /// backup, or backup is off (wired to HistoryBackupService).
+  Future<bool> Function()? legacyKeysSaved;
+
+  /// Signal P6 (§10): after the legacy deletion date the old key goes. While
+  /// it is still here, every chat key and group-key version it opens goes
+  /// into the vault first, and from there into the history backup.
+  Future<void> _deleteOldKeyAfterDate() async {
+    final id = identity, saved = legacyKeysSaved;
+    if (id == null || saved == null) return;
+    await id.deleteOldKey(() async {
+      final myId = await _myId();
+      if (myId.isEmpty) return false;
+      for (final c in await db.select(db.conversationsTable).get()) {
+        try {
+          if (c.type == 'group') {
+            await encryption.getOrFetchGroupKeyCandidates(c.id, myId,
+                refreshFromServer: true);
+          } else {
+            await _dmKeyCandidates(c.id, myId);
+          }
+        } catch (e) {
+          debugPrint('[Legacy] keys for ${c.id} not saved: $e');
+        }
+      }
+      return saved();
+    });
   }
 
   /// §2 "Which scheme a phone writes": the gate's scheme for this chat,
@@ -948,83 +978,9 @@ class MessageRepositoryImpl implements MessageRepository {
   /// Key distribution must come from a key-holding device: any admin of the
   /// group rotates (debounced) so the joiner receives the current key.
   Future<void> _maybeScheduleRotate(String convId, String newUserId) async {
-    // Signal P5 (§9): a group with its first step starts a new sender key
-    // instead of rotating today's group key.
-    if (await _chainOn(convId)) {
-      await senderKeys?.newSenderKey(convId);
-      return;
-    }
-    if (convId.isEmpty) return;
-    final myId = await _myId();
-    if (myId.isEmpty || newUserId == myId) return;
-    final conv = await db.conversationsDao.getConversationById(convId);
-    if (conv?.type != 'group') return;
-    if (!await isCurrentUserAdmin(convId)) return;
-
-    // Deterministic rotate election: with 2+ admins online, every admin
-    // device used to schedule its own rotation; both then read the same
-    // next key_version before either wrote, colliding on
-    // UNIQUE(conversation_id,user_id,key_version). All admins now compute
-    // the same single owner (smallest admin user id) and only that device
-    // rotates. If the owner is offline, no rotation happens on this pass —
-    // the joiner's key-poll and the resume retry reconcile later.
-    if (!await _isRotationOwner(convId, myId)) return;
-
-    _rotateDebounce[convId]?.cancel();
-    _rotateDebounce[convId] = Timer(const Duration(seconds: 3), () async {
-      _rotateDebounce.remove(convId);
-      try {
-        await _rotateGroupKey(convId, myId);
-      } catch (e) {
-        debugPrint('[Group] auto-rotate on join failed: $e');
-      }
-    });
-  }
-
-  /// Election helper: true only if [myId] is the elected rotation owner —
-  /// the lexicographically smallest admin user id of [convId]. Every admin
-  /// device computes the same owner, so exactly one schedules the rotation.
-  /// DAO rows first (cheap); PB fallback when the DAO throws or a fresh
-  /// install has no local member rows yet.
-  Future<bool> _isRotationOwner(String convId, String myId) async {
-    var adminIds = const <String>[];
-    try {
-      final members = await db.conversationsDao.getAllMembersForConversation(
-        convId,
-      );
-      adminIds = members
-          .where((m) => m.role == 'admin')
-          .map((m) => m.userId)
-          .toList();
-    } catch (e) {
-      debugPrint('[Group] rotate election: dao member fetch failed: $e');
-    }
-    if (adminIds.isEmpty) {
-      try {
-        final recs = await _pb
-            .collection('conversation_members')
-            .getFullList(
-              filter: 'conversation_id="$convId"&&role="admin"',
-              batch: 200,
-            );
-        adminIds = recs.map((r) => r.getStringValue('user_id')).toList();
-      } catch (e) {
-        debugPrint('[Group] rotate election: pb admin fetch failed: $e');
-        // Cannot enumerate admins — isCurrentUserAdmin above already
-        // confirmed locally that we are one; proceed rather than stall the
-        // joiner's key distribution forever.
-        return true;
-      }
-    }
-    final sorted = adminIds.where((id) => id.isNotEmpty).toList()..sort();
-    if (sorted.isEmpty) return true;
-    if (sorted.first != myId) {
-      debugPrint(
-        '[Group] rotate election: owner=${sorted.first}, me=$myId -> skip',
-      );
-      return false;
-    }
-    return true;
+    // Signal P5 (§9): a group with its first step starts a new sender key.
+    // P6: every group has one; a group without one waits for an admin.
+    if (await _chainOn(convId)) await senderKeys?.newSenderKey(convId);
   }
 
   Future<void> _subReceipts() async {
@@ -4644,62 +4600,10 @@ class MessageRepositoryImpl implements MessageRepository {
       return;
     }
 
-    // Capture display names BEFORE we drop the membership rows / caches.
-    final removedName = await _userName(userId);
-    final adminName = await _userName(myId);
-
-    // 1) Delete ALL membership rows for this user (defensive against any
-    //    pre-existing duplicates). Do NOT swallow failures — a silent 403
-    //    here was the root cause of #17: the "removed" member stayed a full
-    //    member server-side, reappeared after reopen and kept receiving.
-    //    Let the caller see the error so the failure surfaces.
-    final memberRecs = await _pb
-        .collection('conversation_members')
-        .getFullList(
-          filter: 'conversation_id="$conversationId"&&user_id="$userId"',
-          batch: 50,
-        );
-    for (final rec in memberRecs) {
-      await _pb.collection('conversation_members').delete(rec.id);
-    }
-
-    // 2) Purge any pending invite for this user in this conversation — a live
-    //    invite would let them self-rejoin after being removed.
-    await _purgeInvites(conversationId, userId);
-
-    // 3) Emit "X was removed by Y" only on success, BEFORE the key
-    //    rotation. The removed member still holds the CURRENT group key in
-    //    their cache (their own sync wipes it later), so this row stays
-    //    decryptable for them too; emitting after the rotation would garble
-    //    it. Their device also gets its own local "You were removed" bubble
-    //    from the membership sync — this one is for the remaining members.
-    try {
-      await _emitSystemMessage(
-        conversationId,
-        '$removedName was removed by $adminName',
-        actorUserId: myId,
-      );
-    } catch (e) {
-      debugPrint('[Group] removeMember system message emit failed: $e');
-    }
-    _invalidateCutoff(conversationId);
-
-    // 4) Keep the removed user's historical key rows. They are required to
-    // decrypt messages sent while that user was a member. The new rotation
-    // below creates a fresh version only for current members, so these rows do
-    // not grant access to future messages.
-
-    // 5) Fully remove locally (not a soft 'left' — they were removed by an
-    //    admin). The removed user's own device flips to 'left' via
-    //    _syncConversations when it sees the server row gone.
-    await (db.delete(db.conversationMembersTable)..where(
-          (t) =>
-              t.conversationId.equals(conversationId) & t.userId.equals(userId),
-        ))
-        .go();
-
-    // 6) Rotate the key so the removed member can't read future messages.
-    await _rotateGroupKey(conversationId, myId);
+    // Signal P6: the unsigned removal (member row delete plus a group-key
+    // rotation) is gone; a group without its first step waits for an
+    // admin to update.
+    throw StateError('Waiting for an admin to update.');
   }
 
   Future<void> _purgeInvites(String conversationId, String userId) async {
@@ -4717,129 +4621,6 @@ class MessageRepositoryImpl implements MessageRepository {
     } catch (e) {
       debugPrint('[Group] invite purge on remove failed: $e');
     }
-  }
-
-  /// Test seam (F3 C1): one rotation through the per-chat slot.
-  @visibleForTesting
-  Future<void> debugRotateGroupKey(String convId, String myId) =>
-      _rotateGroupKey(convId, myId);
-
-  /// Every rotation trigger (remove, join debounce, key check) funnels
-  /// through [_rotations], so one device never rotates a group twice at once.
-  Future<void> _rotateGroupKey(String convId, String myId) =>
-      _rotations.run(convId, () => _rotateGroupKeyNow(convId, myId));
-
-  Future<void> _rotateGroupKeyNow(String convId, String myId) async {
-    // Signal P5 (§9): a group with its first step starts a new sender key
-    // instead of rotating today's group key.
-    if (await _chainOn(convId)) {
-      await senderKeys?.newSenderKey(convId);
-      return;
-    }
-    final rotateWatch = Stopwatch()..start();
-    // Version allocation is not a server transaction. If another admin wins
-    // the same max+1 race, never overwrite its row with ciphertext for a
-    // different random key. Retry at the next version instead.
-    for (var attempt = 0; attempt < 3; attempt++) {
-      final newKey = encryption.generateGroupKey();
-
-      // Read CURRENT membership so a just-added member is included and a
-      // removed member is excluded.
-      final memberRecs = await _pb
-          .collection('conversation_members')
-          .getFullList(filter: 'conversation_id="$convId"', batch: 200);
-      // A fully empty group has no recipient and therefore no key to create.
-      // This is valid after the last member leaves/is removed.
-      if (memberRecs.isEmpty) return;
-
-      final existing = await _pb
-          .collection('group_keys')
-          .getList(
-            filter: 'conversation_id="$convId"',
-            sort: '-key_version',
-            perPage: 1,
-          );
-      final newVersion =
-          (existing.items.isEmpty
-              ? 0
-              : existing.items.first.getIntValue('key_version')) +
-          1;
-
-      // Resolve and encrypt every member before the first write. A missing
-      // public key must fail the rotation, not silently create a group where
-      // one member can never decrypt.
-      final encryptedForMember = <String, String>{};
-      for (final m in memberRecs) {
-        final uid = m.getStringValue('user_id');
-        final user = await _pb.collection('users').getOne(uid);
-        await _cacheUserRecord(user);
-        if (user.getStringValue('public_key').isEmpty) {
-          throw StateError('Member $uid has no public key');
-        }
-        // F3 C1: wrap to the pin; a member whose key changed is skipped and
-        // gets their wrap when an admin accepts the new key (catch-up).
-        final pubKey = await _wrapKeyFor(uid, myId, user);
-        if (pubKey == null) {
-          debugPrint('[Keys] skipped wrap for pending key');
-          continue;
-        }
-        encryptedForMember[uid] = await encryption.encryptGroupKeyForMember(
-          newKey,
-          pubKey,
-          convId,
-        );
-      }
-
-      var collision = false;
-      for (final entry in encryptedForMember.entries) {
-        try {
-          await _pb
-              .collection('group_keys')
-              .create(
-                body: {
-                  'conversation_id': convId,
-                  'user_id': entry.key,
-                  'encrypted_key': entry.value,
-                  'encrypted_by_user_id': myId,
-                  'key_version': newVersion,
-                },
-              );
-        } on ClientException catch (e) {
-          // A row already existing at this version proves a concurrent
-          // rotation. Do not update it: its ciphertext may wrap another key.
-          try {
-            await _pb
-                .collection('group_keys')
-                .getFirstListItem(
-                  'conversation_id="$convId"&&user_id="${entry.key}"'
-                  '&&key_version=$newVersion',
-                );
-            collision = true;
-            break;
-          } catch (_) {
-            throw e;
-          }
-        }
-      }
-      if (collision) {
-        debugPrint('[Group] rotation collision at v$newVersion; retrying');
-        continue;
-      }
-
-      // Historical versions are required for cold-start decryption.
-      // C: saveGroupKey = disk + process-memory write-through (raw
-      // storage.write here would leave the RAM map serving the old key).
-      await encryption.saveGroupKey(convId, newKey);
-      await encryption.saveGroupKey(convId, newKey, version: newVersion);
-      await storage.delete(key: 'contact_key_${convId}_gk');
-      // R3: no ids.
-      debugPrint(
-        '[Group] rotated v$newVersion members=${memberRecs.length} '
-        'ms=${rotateWatch.elapsedMilliseconds}',
-      );
-      return;
-    }
-    throw StateError('Group-key rotation conflicted repeatedly: $convId');
   }
 
   @override
@@ -5354,75 +5135,9 @@ class MessageRepositoryImpl implements MessageRepository {
       _rotations.run(convId, () => _checkGroupKeyHoldersNow(convId));
 
   Future<void> _checkGroupKeyHoldersNow(String convId) async {
-    // Signal P5 (§9): a group with its first step starts a new sender key
-    // instead of rotating today's group key.
-    if (await _chainOn(convId)) {
-      await senderKeys?.newSenderKey(convId);
-      return;
-    }
-    final myId = await _myId();
-    if (myId.isEmpty) return;
-    // Local gate first: plain members' phones make no request.
-    final conv = await db.conversationsDao.getConversationById(convId);
-    if (conv?.type != 'group') return;
-    final mine = await db.conversationsDao.getMemberByUserAndConv(
-      myId,
-      convId,
-    );
-    if (mine?.role != 'admin') return;
-
-    final List<RecordModel> members;
-    try {
-      members = await _pb
-          .collection('conversation_members')
-          .getFullList(filter: 'conversation_id="$convId"', batch: 200);
-    } catch (e) {
-      debugPrint('[Group] key check: member list failed: $e');
-      return; // the resume net (T3) retries
-    }
-    // Elect from the fresh server list: the local one may still name the
-    // leaver as the smallest-id admin.
-    final adminIds = [
-      for (final r in members)
-        if (r.getStringValue('role') == 'admin') r.getStringValue('user_id'),
-    ]..sort();
-    if (adminIds.isEmpty || adminIds.first != myId) return;
-
-    final keys = await _pb
-        .collection('group_keys')
-        .getFullList(filter: 'conversation_id="$convId"', batch: 200);
-    final maxByUser = <String, int>{};
-    var current = 0;
-    for (final k in keys) {
-      final uid = k.getStringValue('user_id');
-      final v = k.getIntValue('key_version');
-      if (v > current) current = v;
-      if ((maxByUser[uid] ?? 0) < v) maxByUser[uid] = v;
-    }
-    final memberIds = {for (final r in members) r.getStringValue('user_id')};
-    final missing = current == 0
-        ? memberIds
-        : membersMissingCurrentKey(
-            memberToMaxVersion: {for (final u in memberIds) u: maxByUser[u]},
-            currentVersion: current,
-          );
-    final stale = keyHoldersNotMembers(
-      keyRows: [
-        for (final k in keys)
-          (
-            userId: k.getStringValue('user_id'),
-            version: k.getIntValue('key_version'),
-          ),
-      ],
-      memberIds: memberIds,
-      currentVersion: current,
-    );
-    if (missing.isEmpty && stale.isEmpty) return;
-    // R3: counts only, no ids.
-    debugPrint(
-      '[Group] key check missing=${missing.length} stale=${stale.length}',
-    );
-    await _rotateGroupKeyNow(convId, myId);
+    // Signal P5 (§9): a member change starts a new sender key. P6: the
+    // group-key holder check is gone with the group-key path.
+    if (await _chainOn(convId)) await senderKeys?.newSenderKey(convId);
   }
 
   Future<DateTime?> _readCursor(String convId) async {
@@ -7191,43 +6906,10 @@ class MessageRepositoryImpl implements MessageRepository {
   Future<void> acceptRotations = Future.value();
 
   Future<void> _rotateAfterAccept(List<String> chats, String myId) async {
-    // Signal P5: groups with a chain start a new sender key instead.
-    final legacy = <String>[];
+    // Signal P5: groups with a chain start a new sender key (P6: all).
     for (final c in chats) {
-      if (await _chainOn(c)) {
-        await senderKeys?.newSenderKey(c);
-      } else {
-        legacy.add(c);
-      }
+      if (await _chainOn(c)) await senderKeys?.newSenderKey(c);
     }
-    chats = legacy;
-    for (final convId in chats) {
-      try {
-        final conv = await db.conversationsDao.getConversationById(convId);
-        if (conv?.type != 'group') continue;
-        if (!await isCurrentUserAdmin(convId)) continue;
-        await _rotateGroupKey(convId, myId);
-        debugPrint('[Keys] rotated after accepting a new code');
-      } catch (e) {
-        debugPrint('[Keys] rotation after accept failed: $e');
-      }
-    }
-  }
-
-  /// The key a group key is wrapped to for [uid] (audit F3, spec C1): my
-  /// own local key for me, the pin for anyone else, null while their key is
-  /// pending. [user] is the record just cached (that ran the pin check).
-  Future<String?> _wrapKeyFor(String uid, String myId, RecordModel user) async {
-    if (uid == myId) {
-      final local = await storage.getLocalPublicKey();
-      return (local != null && local.isNotEmpty)
-          ? local
-          : user.getStringValue('public_key');
-    }
-    final pin = await db.contactKeys.get(uid);
-    if (pin == null) return user.getStringValue('public_key');
-    if (pin.isPending) return null;
-    return pin.key;
   }
 
   /// DM decrypt candidates: every key accepted for the peer, never a pending
@@ -7242,19 +6924,10 @@ class MessageRepositoryImpl implements MessageRepository {
       throw const MissingKeyException('no other member resolved');
     }
     final pin = await db.contactKeys.get(other);
-    if (pin == null) {
-      throw const MissingKeyException('peer public key not available yet');
-    }
-    final keys = <List<int>>[];
-    for (final k in pin.acceptedKeys) {
-      try {
-        keys.add(await encryption.getOrDeriveConversationKey(convId, k));
-      } on MissingKeyException {
-        rethrow; // no device key pair: K1, never generate
-      } catch (e) {
-        debugPrint('[Keys] skipped an unusable accepted key: $e');
-      }
-    }
+    // Signal P6: derived keys while the old key exists, plus the chat keys
+    // in the vault (restored ones too); never generates a key (K1).
+    final keys = await encryption.legacyChatKeys(
+        convId, pin?.acceptedKeys ?? const []);
     if (keys.isEmpty) throw const MissingKeyException('no usable peer key');
     return keys;
   }
@@ -7853,6 +7526,9 @@ final messageRepositoryProvider = Provider<MessageRepository>((ref) {
     chain: ref.read(groupChainServiceProvider),
     senderKeys: ref.read(senderKeyServiceProvider),
   );
+  // Signal P6: read lazily (the backup service reads the identity service).
+  repo.legacyKeysSaved =
+      () => ref.read(historyBackupServiceProvider).legacyKeysSaved();
   FcmService.setRepository(repo);
   return repo;
 });

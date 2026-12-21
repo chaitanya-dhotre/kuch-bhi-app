@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../core/crypto/inner_payload.dart';
+import '../core/crypto/legacy_crypto.dart';
 import '../data/local/database/app_database.dart';
 import '../data/local/database/content_key_store.dart';
 import 'encryption_service.dart';
@@ -241,7 +242,7 @@ class EnvelopeQueue {
       return null; // a resend may still bring its key; nothing to write
     }
     final env = row.envelope!;
-    final version = EncryptionService.envelopeV1Version(env);
+    final version = LegacyCrypto.envelopeV1Version(env);
     if (version == null) {
       return const _Verdict('failed', DecryptReason.badEnvelope);
     }

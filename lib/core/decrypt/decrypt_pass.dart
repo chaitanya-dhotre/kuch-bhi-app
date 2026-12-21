@@ -588,11 +588,7 @@ class DecryptPass {
       // Audit F3 (spec B3): only keys this phone accepted, never the server's
       // current one, so a swapped or pending key opens nothing.
       final pin = await _db.contactKeys.get(otherUserId);
-      if (pin == null) return const [];
-      return [
-        for (final pub in pin.acceptedKeys)
-          await _enc.getOrDeriveConversationKey(convId, pub),
-      ];
+      return await _enc.legacyChatKeys(convId, pin?.acceptedKeys ?? const []);
     } catch (_) {
       return const []; // MissingKeyException / offline / bad peer key
     }

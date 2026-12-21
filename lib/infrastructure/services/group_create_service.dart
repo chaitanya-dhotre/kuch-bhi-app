@@ -44,44 +44,12 @@ class GroupCreateService {
     return conv;
   }
 
-  Future<RecordModel> createMemberRecord(Map<String, dynamic> body) async {
-    final pb = _client.pb;
-    return pb.collection('conversation_members').create(body: body);
-  }
-
   /// The member row [userId] holds in [conversationId] (P5: written in the
   /// `create` batch, which returns no records).
   Future<RecordModel> memberRecord(String conversationId, String userId) =>
       _client.pb.collection('conversation_members').getFirstListItem(
             'conversation_id="$conversationId"&&user_id="$userId"',
           );
-
-  Future<List<RecordModel>> addMembers({
-    required String conversationId,
-    required List<String> memberIds,
-  }) async {
-    final pb = _client.pb;
-    final List<RecordModel> memberRecords = [];
-    for (final memberId in memberIds) {
-      final rec = await pb.collection('conversation_members').create(body: {
-        'conversation_id': conversationId,
-        'user_id':         memberId,
-        'role':            'member',
-      });
-      memberRecords.add(rec);
-    }
-    return memberRecords;
-  }
-
-  Future<RecordModel> getUserRecord(String userId) async {
-    final pb = _client.pb;
-    return pb.collection('users').getOne(userId);
-  }
-
-  Future<RecordModel> createGroupKey(Map<String, dynamic> body) async {
-    final pb = _client.pb;
-    return pb.collection('group_keys').create(body: body);
-  }
 
   Future<void> deleteConversation(String conversationId) async {
     await _client.pb.collection('conversations').delete(conversationId);
