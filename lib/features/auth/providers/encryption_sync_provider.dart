@@ -44,7 +44,10 @@ final encryptionSyncProvider = FutureProvider<EncryptionSyncStatus>((ref) async 
 
   // 1. Check local key
   final hasLocal = await enc.hasLocalPrivateKey();
-  if (!hasLocal && await _legacyDatePassed(ref)) {
+  // The identity key also counts before the date: a restore over a blanked
+  // key backup (e.g. left by a test-date build) brings it back without the
+  // old key, and must not loop back to Restore or offer setup.
+  if (!hasLocal && (await enc.hasIdentityKey() || await _legacyDatePassed(ref))) {
     // Signal P6 (decision 2026-12-20): no old key is normal now. The
     // identity key means set up; an account with a reset key on the server
     // restores with its recovery key; only a new account sets one up.

@@ -721,7 +721,23 @@ class EncryptionService with LegacyCrypto {
     try {
       final userRecord = await _pb.collection('users').getOne(userId);
       final encrypted = userRecord.getStringValue('private_key_encrypted');
-      return encrypted.isNotEmpty;
+      if (encrypted.isNotEmpty) return true;
+      // A blank key backup (blanked after the legacy deletion date, or by a
+      // test-date build) still means "has a recovery key" when the account's
+      // key bundle holds a reset key: route to Restore, never make a new key.
+      final ResultList<RecordModel> rows;
+      try {
+        rows = await _pb.collection('key_bundles').getList(
+              perPage: 1,
+              filter: _pb.filter('user = {:u}', {'u': userId}),
+              fields: 'reset_key',
+            );
+      } on ClientException catch (e) {
+        if (e.statusCode == 404) return false; // no key_bundles: no reset key
+        rethrow;
+      }
+      return rows.items.isNotEmpty &&
+          rows.items.first.getStringValue('reset_key').isNotEmpty;
     } catch (e) {
       debugPrint('[Enc] hasPocketBaseBackup check failed (unknown): $e');
       return null;
