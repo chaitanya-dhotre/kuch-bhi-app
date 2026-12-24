@@ -3,11 +3,82 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 
+import '../../core/theme/app_icons.dart';
+import '../../core/theme/app_type.dart';
 import '../../core/theme/tokens.dart';
+import '../../core/widgets/app_field.dart';
 
-/// Widget sweep D-14: how strong a new password looks. Advisory only: the
-/// rule to submit stays "8 or more"; Strong is never required.
+/// Widget sweep D-14: how strong a new password looks. Advisory only: only
+/// [kNeededPasswordRules] must be met; Strong is never required.
 enum PasswordStrength { weak, okay, strong }
+
+/// Round 2 B1: the list under Register's password field.
+enum PasswordRule { length, lettersAndNumbers, upperAndLower, symbol, hardToGuess }
+
+/// The author's choice (2026-12-22): these to sign up, the rest as advice.
+const kNeededPasswordRules = [
+  PasswordRule.length,
+  PasswordRule.lettersAndNumbers,
+];
+
+const kPasswordRuleText = {
+  PasswordRule.length: 'At least 8 characters',
+  PasswordRule.lettersAndNumbers: 'Letters and numbers',
+  PasswordRule.upperAndLower: 'Upper and lower case letters',
+  PasswordRule.symbol: 'A symbol, like ! or ?',
+  PasswordRule.hardToGuess: 'Not easy to guess, like a name or 1234',
+};
+
+/// PocketBase refuses a longer password.
+const _maxLength = 71;
+const kPasswordTooLong = 'Use $_maxLength characters or fewer';
+
+/// The rules [password] meets. The ticks, the meter and the error all come
+/// from here, so they can't disagree: every tick means Strong, and a password
+/// that is allowed but Weak never has [PasswordRule.hardToGuess].
+Set<PasswordRule> metPasswordRules(
+  String password, {
+  List<String> names = const [],
+}) {
+  bool has(String pattern) => RegExp(pattern, unicode: true).hasMatch(password);
+  final long = password.runes.length >= 8;
+  return {
+    if (long) PasswordRule.length,
+    if (has(r'\p{L}') && has(r'\p{Nd}')) PasswordRule.lettersAndNumbers,
+    if (has(r'\p{Lu}') && has(r'\p{Ll}')) PasswordRule.upperAndLower,
+    if (_symbol.hasMatch(password)) PasswordRule.symbol,
+    if (long &&
+        !_isCommon(password) &&
+        !_hasName(password, names) &&
+        !_hasRun(password.runes.toList()))
+      PasswordRule.hardToGuess,
+  };
+}
+
+/// What stops [password] at sign-up, or null.
+String? passwordProblem(String password) {
+  if (password.runes.length > _maxLength) return kPasswordTooLong;
+  final met = metPasswordRules(password);
+  for (final rule in kNeededPasswordRules) {
+    if (!met.contains(rule)) return kPasswordRuleText[rule];
+  }
+  return null;
+}
+
+final _symbol = RegExp(r'[!-/:-@\[-`{-~ ]');
+
+bool _isCommon(String password) {
+  final lower = password.toLowerCase();
+  final stem = lower.replaceAll(RegExp(r'[\d!@#$%^&*.?_-]+$'), '');
+  return _common.contains(lower) || _common.contains(stem);
+}
+
+bool _hasName(String password, List<String> names) {
+  final lower = password.toLowerCase();
+  return names
+      .map((n) => n.trim().toLowerCase())
+      .any((n) => n.length >= 3 && lower.contains(n));
+}
 
 extension PasswordStrengthWord on PasswordStrength {
   String get word => switch (this) {
@@ -26,11 +97,10 @@ PasswordStrength passwordStrength(
   List<String> names = const [],
 }) {
   final chars = password.runes.toList();
-  if (chars.length < 8) return PasswordStrength.weak;
-  final lower = password.toLowerCase();
-  final stem = lower.replaceAll(RegExp(r'[\d!@#$%^&*.?_-]+$'), '');
-  if (_common.contains(lower) || _common.contains(stem)) {
-    return PasswordStrength.weak;
+  if (chars.length < 8 || _isCommon(password)) return PasswordStrength.weak;
+  if (metPasswordRules(password, names: names).length ==
+      PasswordRule.values.length) {
+    return PasswordStrength.strong;
   }
 
   var points = chars.length >= 16
@@ -41,18 +111,11 @@ PasswordStrength passwordStrength(
   var kinds = 0;
   if (RegExp('[a-z]').hasMatch(password)) kinds++;
   if (RegExp('[A-Z]').hasMatch(password)) kinds++;
-  if (RegExp(r'\d').hasMatch(password)) kinds++;
-  if (RegExp(r'[!-/:-@\[-`{-~ ]').hasMatch(password)) kinds++;
+  if (RegExp(r'\p{Nd}', unicode: true).hasMatch(password)) kinds++;
+  if (_symbol.hasMatch(password)) kinds++;
   if (chars.any((c) => c > 0x7F)) kinds++;
   points += (kinds - 1).clamp(0, 3);
-
-  for (final n in names) {
-    final name = n.trim().toLowerCase();
-    if (name.length >= 3 && lower.contains(name)) {
-      points -= 2;
-      break;
-    }
-  }
+  if (_hasName(password, names)) points -= 2;
   if (_hasRun(chars)) points -= 2;
 
   if (points >= 4) return PasswordStrength.strong;
@@ -71,7 +134,8 @@ bool _hasRun(List<int> c) {
 }
 
 /// The meter under Register's password field: 3 segments and the word, so
-/// colour is never the only signal. TalkBack hears it once typing pauses.
+/// colour is never the only signal. Its room is kept while the field is
+/// empty. TalkBack hears it, and what is still needed, once typing pauses.
 class PasswordStrengthMeter extends StatefulWidget {
   const PasswordStrengthMeter({
     super.key,
@@ -90,7 +154,7 @@ class PasswordStrengthMeter extends StatefulWidget {
 
 class _PasswordStrengthMeterState extends State<PasswordStrengthMeter> {
   Timer? _pause;
-  PasswordStrength? _announced;
+  String? _announced;
 
   @override
   void initState() {
@@ -119,12 +183,18 @@ class _PasswordStrengthMeterState extends State<PasswordStrengthMeter> {
     }
     _pause = Timer(const Duration(milliseconds: 500), () {
       if (!mounted || widget.controller.text.isEmpty) return;
-      final s = _strength;
-      if (s == _announced) return;
-      _announced = s;
+      final met = metPasswordRules(widget.controller.text);
+      final needed = [
+        for (final r in kNeededPasswordRules)
+          if (!met.contains(r)) kPasswordRuleText[r]!.toLowerCase(),
+      ];
+      final said = 'Password strength: ${_strength.word.toLowerCase()}'
+          '${needed.isEmpty ? '' : '. Still needed: ${needed.join(', ')}'}';
+      if (said == _announced) return;
+      _announced = said;
       SemanticsService.sendAnnouncement(
         View.of(context),
-        'Password strength: ${s.word.toLowerCase()}',
+        said,
         Directionality.of(context),
       );
     });
@@ -132,17 +202,23 @@ class _PasswordStrengthMeterState extends State<PasswordStrengthMeter> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.controller.text.isEmpty) return const SizedBox.shrink();
     final t = context.t;
+    final empty = widget.controller.text.isEmpty;
     final s = _strength;
-    final filled = s.index + 1;
+    final filled = empty ? 0 : s.index + 1;
     final color = switch (s) {
       PasswordStrength.weak => t.error,
       PasswordStrength.okay => t.accent,
       PasswordStrength.strong => t.success,
     };
+    final style = TextStyle(
+      fontSize: AppType.footnote,
+      height: 18 / AppType.footnote,
+      fontWeight: FontWeight.w600,
+      color: t.inkSoft,
+    );
     return Semantics(
-      label: 'Password strength: ${s.word.toLowerCase()}',
+      label: empty ? null : 'Password strength: ${s.word.toLowerCase()}',
       excludeSemantics: true,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
@@ -162,13 +238,125 @@ class _PasswordStrengthMeterState extends State<PasswordStrengthMeter> {
               ),
             ],
             const SizedBox(width: 12),
-            Text(
-              s.word,
-              style: TextStyle(
-                fontSize: 13,
-                height: 18 / 13,
-                fontWeight: FontWeight.w600,
-                color: t.inkSoft,
+            KeepRoom(
+              texts: [for (final w in PasswordStrength.values) w.word],
+              style: style,
+              child: Text(empty ? '' : s.word, style: style),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Round 2 B1: what a password needs, shown before typing and ticked live.
+/// With [error] (the field was left, or submitted) the needed lines that
+/// aren't met turn into the error, so nothing is said twice.
+class PasswordRules extends StatelessWidget {
+  const PasswordRules({
+    super.key,
+    required this.controller,
+    this.names = const [],
+    this.error = false,
+  });
+
+  final TextEditingController controller;
+  final List<TextEditingController> names;
+  final bool error;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([controller, ...names]),
+    builder: (context, _) {
+      final t = context.t;
+      final password = controller.text;
+      final met = metPasswordRules(
+        password,
+        names: [for (final c in names) c.text],
+      );
+      final tooLong = passwordProblem(password) == kPasswordTooLong;
+      Widget heading(String text) => Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Text(
+          text,
+          style: TextStyle(
+            fontSize: AppType.footnote,
+            height: 18 / AppType.footnote,
+            fontWeight: FontWeight.w600,
+            color: t.inkSoft,
+          ),
+        ),
+      );
+      Widget line(PasswordRule rule) {
+        final long = tooLong && rule == PasswordRule.length;
+        return _RuleLine(
+          text: long ? kPasswordTooLong : kPasswordRuleText[rule]!,
+          met: met.contains(rule) && !long,
+          error: error && kNeededPasswordRules.contains(rule),
+        );
+      }
+
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            heading('Needed'),
+            for (final r in kNeededPasswordRules) line(r),
+            heading('Makes it stronger'),
+            for (final r in PasswordRule.values)
+              if (!kNeededPasswordRules.contains(r)) line(r),
+          ],
+        ),
+      );
+    },
+  );
+}
+
+class _RuleLine extends StatelessWidget {
+  const _RuleLine({required this.text, required this.met, required this.error});
+  final String text;
+  final bool met;
+  final bool error;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.t;
+    final bad = error && !met;
+    // Three shapes, so colour is never the only signal.
+    final (icon, color) = met
+        ? (AppIcons.checkCircleOn, t.success)
+        : bad
+        ? (AppIcons.error, t.error)
+        : (AppIcons.circle, t.inkSoft);
+    return Semantics(
+      container: true,
+      excludeSemantics: true,
+      liveRegion: bad,
+      label: '$text, ${met ? 'done' : bad ? 'still needed' : 'not yet'}',
+      child: Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // Centred on the first line at any text size.
+            SizedBox(
+              height: MediaQuery.textScalerOf(context).scale(13) * 18 / 13,
+              child: AnimatedSwitcher(
+                duration: motionOf(context, WarmPopTokens.motionFast),
+                child: Icon(icon, key: ValueKey(icon), size: 16, color: color),
+              ),
+            ),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                text,
+                style: TextStyle(
+                  fontSize: AppType.footnote,
+                  height: 18 / AppType.footnote,
+                  color: met || bad ? t.ink : t.inkSoft,
+                ),
               ),
             ),
           ],

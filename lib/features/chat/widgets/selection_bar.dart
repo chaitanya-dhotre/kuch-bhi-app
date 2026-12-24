@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_dialog.dart';
 import '../../../core/widgets/app_sheet.dart';
 import '../../../core/widgets/app_toast.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../domain/entities/message.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart';
@@ -61,57 +64,68 @@ class SelectionBar extends StatelessWidget {
           ),
         );
 
+    // ✕ takes the place of back; the rest is one pill.
     return SizedBox(
       height: 56,
       child: Row(
         children: [
-          IconButton(
+          FloatingButton(
             tooltip: 'Exit selection',
-            color: t.ink,
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            icon: const Icon(Icons.close),
+            icon: AppIcons.close,
             onPressed: onExit,
           ),
+          const SizedBox(width: kFloatingGap),
           Expanded(
-            child: Semantics(
-              liveRegion: true,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  '$count selected',
-                  maxLines: 1,
-                  style: TextStyle(
-                    color: t.ink,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
+            child: FloatingSurface(
+              child: Row(
+                children: [
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Semantics(
+                      liveRegion: true,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '$count selected',
+                          maxLines: 1,
+                          style: TextStyle(
+                            color: t.ink,
+                            fontSize: AppType.body,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                ),
+                  if (onForward != null)
+                    action(
+                      AppIcons.forward,
+                      'Forward selected messages',
+                      canForward ? onForward : null,
+                    ),
+                  if (onCopy != null)
+                    action(
+                      AppIcons.copy,
+                      'Copy selected messages',
+                      canCopy ? onCopy : null,
+                    ),
+                  if (onStar != null)
+                    action(
+                      starState ? AppIcons.starOn : AppIcons.star,
+                      starState
+                          ? 'Unstar selected messages'
+                          : 'Star selected messages',
+                      canStar ? onStar : null,
+                    ),
+                  action(
+                    AppIcons.delete,
+                    'Delete selected messages',
+                    count > 0 ? onDelete : null,
+                  ),
+                ],
               ),
             ),
-          ),
-          if (onForward != null)
-            action(
-              Icons.shortcut_rounded,
-              'Forward selected messages',
-              canForward ? onForward : null,
-            ),
-          if (onCopy != null)
-            action(
-              Icons.copy_outlined,
-              'Copy selected messages',
-              canCopy ? onCopy : null,
-            ),
-          if (onStar != null)
-            action(
-              starState ? Icons.star : Icons.star_outline,
-              starState ? 'Unstar selected messages' : 'Star selected messages',
-              canStar ? onStar : null,
-            ),
-          action(
-            Icons.delete_outline,
-            'Delete selected messages',
-            count > 0 ? onDelete : null,
           ),
         ],
       ),
@@ -148,7 +162,7 @@ Future<bool> deleteSelectedMessages(
         ? 'This message will be deleted for everyone in this chat.'
         : 'These messages will be deleted for everyone in this chat.',
     confirmLabel: 'Delete',
-    confirmIcon: Icons.delete_outline,
+    confirmIcon: AppIcons.delete,
     destructive: true,
   );
   if (!ok || !context.mounted) return false;
@@ -184,13 +198,13 @@ Future<String?> _deleteChoice(BuildContext context) {
         return AppSheetChrome(
           children: [
             SheetActionRow(
-              icon: Icons.delete_outline,
+              icon: AppIcons.delete,
               label: 'Delete for me',
               destructive: true,
               onTap: () => Navigator.of(sheetContext).pop('me'),
             ),
             SheetActionRow(
-              icon: Icons.delete_forever_outlined,
+              icon: AppIcons.delete,
               label: 'Delete for everyone',
               destructive: true,
               enabled: online,

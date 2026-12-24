@@ -3,10 +3,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_toast.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../providers/auth_provider.dart';
 import '../widgets/auth_text_field.dart';
@@ -71,12 +72,20 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
 
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: pageAppBar(context, 'Reset password'),
-      body: SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.symmetric(horizontal: kAuthGutter),
-          child: _sentTo == null ? _form(online) : _sent(_sentTo!),
+      body: FloatingPage(
+        title: 'Reset password',
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: kAuthGutter),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const TopRoom(),
+                _sentTo == null ? _form(online) : _sent(_sentTo!),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -135,7 +144,7 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
             height: 72,
             decoration:
                 BoxDecoration(color: t.surface2, shape: BoxShape.circle),
-            child: Icon(Icons.mark_email_read_outlined, size: 32, color: t.ink),
+            child: Icon(AppIcons.mailOpen, size: 32, color: t.ink),
           ),
         ),
         const SizedBox(height: 24),

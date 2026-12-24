@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/settings_tile.dart';
 import '../../auth/providers/auth_provider.dart';
@@ -25,7 +26,7 @@ class AccountEmailGroup extends ConsumerWidget {
     return SettingsGroup(children: [
       SettingsTile(
         key: const ValueKey('settings-email-row'),
-        icon: Icons.mail_outline,
+        icon: AppIcons.mail,
         title: 'Email',
         subtitleWidget: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -35,7 +36,7 @@ class AccountEmailGroup extends ConsumerWidget {
           ],
         ),
         trailing:
-            canChange ? Icon(Icons.chevron_right, color: t.inkFaint) : null,
+            canChange ? Icon(AppIcons.chevronRight, size: 18, color: t.inkFaint) : null,
         onTap: canChange ? () => context.push(AppRoutes.changeEmail) : null,
       ),
     ]);

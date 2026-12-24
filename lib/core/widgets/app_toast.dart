@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/tokens.dart';
+import '../theme/app_icons.dart';
+import '../theme/app_type.dart';
+import 'first_line_icon.dart';
 
 /// Floating snackbar with the Warm Pop treatment. [error] shows an error
 /// stripe (t.error) instead of the neutral ink surface.
@@ -27,14 +30,18 @@ void showToast(
             width: error ? 1.5 : 1),
       ),
       content: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (error) ...[
-            Icon(Icons.error_outline, color: t.error, size: 18),
+            FirstLineIcon(
+              lineHeight: 22,
+              child: Icon(AppIcons.error, color: t.error, size: 18),
+            ),
             const SizedBox(width: 8),
           ],
           Expanded(
             child: Text(message,
-                style: TextStyle(fontSize: 15, height: 22 / 15, color: t.ink)),
+                style: TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: t.ink)),
           ),
         ],
       ),

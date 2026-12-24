@@ -31,13 +31,10 @@ enum MessageAction {
 
 /// Hint shown on disabled controls / snackbars when an action is blocked
 /// offline. Single string — the user-visible half of the contract.
-const String kOfflineActionHint = 'Available online';
+const String kOfflineActionHint = 'Needs internet';
 const String kUploadNotSent = 'Not sent';
 const String kUploadTryAgain = 'Try again';
 const String kUploadWaiting = 'Waiting for connection';
-const String kMediaExpired = 'Media expired';
-const String kMediaNoLongerAvailable = 'No longer available';
-const String kMediaCantDecrypt = "Can't decrypt";
 const String kUploadTooBig = 'Too big to send. The limit is 100 MB.';
 const String kGifSentAsIs = 'GIFs are sent as they are.';
 

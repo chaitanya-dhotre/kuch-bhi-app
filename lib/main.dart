@@ -14,6 +14,7 @@ import 'app.dart';
 import 'core/config/data_source.dart';
 import 'core/config/fake_message_repository.dart';
 import 'core/network/pocketbase_client.dart';
+import 'core/utils/emoji_fonts.dart';
 import 'data/local/database/app_database.dart';
 import 'data/local/secure_storage/secure_storage_service.dart';
 import 'firebase_options.dart';
@@ -21,6 +22,7 @@ import 'features/app_lock/app_lock_controller.dart';
 import 'features/app_lock/app_lock_platform.dart';
 import 'features/mascot/capy.dart';
 import 'features/mascot/capy_look.dart';
+import 'infrastructure/media/media_blob_store.dart' show moveMediaOutOfCache;
 import 'infrastructure/repositories/message_repository_impl.dart'
     show messageRepositoryProvider;
 import 'services/fcm_service.dart';
@@ -50,10 +52,13 @@ Future<void> main() async {
   // GIFs, and needs no storage permission.
   final picker = ImagePickerPlatform.instance;
   if (picker is ImagePickerAndroid) picker.useAndroidPhotoPicker = true;
-  // The bundled emoji font is OFL: its licence shows in About → Licences.
+  // The bundled emoji font (OFL) and the icons (MIT): their licences show in
+  // About → Licences.
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks(['Noto Color Emoji'],
-        await rootBundle.loadString('assets/fonts/NotoEmojiNew/OFL.txt'));
+        await rootBundle.loadString('assets/fonts/NotoEmoji/OFL.txt'));
+    yield LicenseEntryWithLineBreaks(['Phosphor Icons'],
+        await rootBundle.loadString('assets/fonts/KuchBhiIcons/LICENSE.txt'));
   });
 
   await SystemChrome.setPreferredOrientations([
@@ -83,12 +88,14 @@ Future<void> main() async {
   }));
 
   await FcmService.init(db, secureStorage);
+  await moveMediaOutOfCache(db.mediaBlobDao);
   FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
 
   // FCM token registration is handled by auth_repository_impl and fcm_service.
 
-  // Mascot file starts loading now so the lock and splash usually have it by
-  // their first frame. Never awaited (mascot spec F1, G0.3).
+  // The capybara starts loading now, so the first page usually has it by its
+  // first frame. Never awaited.
+  unawaited(CapyPictures.load());
   unawaited(CapyLoader.source);
   startCapyLookClock();
 
@@ -117,4 +124,14 @@ Future<void> main() async {
       child: const KuchBhiApp(),
     ),
   );
+
+  // After the first frame, so no phone starts slower for it.
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    try {
+      final loaded = await loadMissingEmojiFonts();
+      debugPrint('[Emoji] ours for: $loaded');
+    } catch (e) {
+      debugPrint('[Emoji] load failed: $e'); // boxes, as without the fonts
+    }
+  });
 }

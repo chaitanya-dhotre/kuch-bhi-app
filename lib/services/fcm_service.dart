@@ -374,7 +374,30 @@ class FcmService {
 
   // ── Foreground handler ─────────────────────────────────────────
 
+  /// Whether an account is signed in here. Sign-out no longer waits for the
+  /// push token's clean-up (D7), so a push for the old account can still
+  /// come in; it must not show a friend's name on a signed-out phone.
+  @visibleForTesting
+  static Future<bool> isSignedIn(AppDatabase db) async =>
+      (await db.settingsDao.getSetting(AppSettingsKeys.currentUserId) ?? '')
+          .isNotEmpty;
+
+  /// A failed read counts as signed in: never lose a notification.
+  static Future<bool> _signedIn() async {
+    AppDatabase? localDb;
+    try {
+      localDb = _db ?? AppDatabase();
+      return await isSignedIn(localDb);
+    } catch (e) {
+      debugPrint('[FCM] signed-in check failed: $e');
+      return true;
+    } finally {
+      if (_db == null && localDb != null) await localDb.close();
+    }
+  }
+
   static Future<void> _handleForegroundMessage(RemoteMessage msg) async {
+    if (!await _signedIn()) return;
     final data = msg.data;
     final type = data['type'] as String?;
 
@@ -415,6 +438,7 @@ class FcmService {
   // ── Background handler (called from main.dart) ─────────────────
 
   static Future<void> handleBackgroundMessage(RemoteMessage msg) async {
+    if (!await _signedIn()) return;
     // The background isolate has NOT run init() — set up notifications first,
     // otherwise the channel doesn't exist and nothing is shown.
     await _ensureNotifications();
@@ -529,16 +553,38 @@ class FcmService {
         if (_db == null) await localDb.close();
         return;
       }
-      final rawType = r.getStringValue('type');
       // Keyed on serverId (unique index): when the main isolate already
       // cached this message under a UUID, this updates that row instead of
       // inserting a duplicate bubble.
-      await localDb.messagesDao.upsertMessageByServerId(
-          MessagesTableCompanion.insert(
-        localId:        messageId, // deterministic; matches existing row on conflict
-        serverId:       Value(messageId),
-        conversationId: conversationId,
+      await localDb.messagesDao.upsertMessageByServerId(pushRow(r));
+      if (_db == null) await localDb.close();
+    } catch (e) {
+      debugPrint('[FCM] bg cache message error: $e');
+    }
+  }
+
+  /// The row a push saves. The next catch-up starts after it, so a field left
+  /// out here stays missing: keep it in step with the repository's
+  /// `_companionFromRecord`.
+  @visibleForTesting
+  static MessagesTableCompanion pushRow(RecordModel r) {
+    String? text(String field) {
+      final v = r.getStringValue(field);
+      return v.isEmpty ? null : v;
+    }
+
+    final rawType = r.getStringValue('type');
+    final albumId = text('album_id');
+    return MessagesTableCompanion.insert(
+        localId:        r.id, // deterministic; matches existing row on conflict
+        serverId:       Value(r.id),
+        conversationId: r.getStringValue('conversation_id'),
         senderId:       r.getStringValue('sender_id'),
+        replyToId:      Value(text('reply_to_id')),
+        mediaId:        Value(text('media_id')),
+        albumId:        Value(albumId),
+        albumIndex:     Value(
+            albumId == null ? null : r.getIntValue('album_index')),
         type:           rawType == 'file' ? 'document' : rawType,
         encryptedBody:  r.getStringValue('encrypted_body'),
         iv:             r.getStringValue('iv'),
@@ -557,19 +603,13 @@ class FcmService {
         // Signal P1: ciphertext only, still; the envelope queue opens it on
         // the main isolate (the push isolate never touches keys).
         scheme:         Value(r.getIntValue('scheme')),
-        envelope:       Value(r.getStringValue('envelope').isEmpty
-            ? null
-            : r.getStringValue('envelope')),
+        envelope:       Value(text('envelope')),
         disappearAfter: Value(r.getIntValue('disappear_after') > 0
             ? r.getIntValue('disappear_after')
             : null),
         createdAt:      DateTime.tryParse(r.created) ?? DateTime.now(),
         updatedAt:      DateTime.now(),
-      ));
-      if (_db == null) await localDb.close();
-    } catch (e) {
-      debugPrint('[FCM] bg cache message error: $e');
-    }
+      );
   }
 
   // ── Mark delivered ─────────────────────────────────────────────

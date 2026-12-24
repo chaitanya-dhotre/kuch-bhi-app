@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:intl/intl.dart';
+import '../theme/app_icons.dart';
+import '../theme/app_type.dart';
 import '../theme/tokens.dart';
 import '../utils/app_haptic.dart';
 import 'app_avatar.dart';
 import 'app_badge.dart';
 import 'change_motion.dart';
+import 'check_disc.dart';
 
 /// One swipe action on a [ChatTile] (widget sweep D-2): an icon and a word
 /// under the card while it slides, and the same action for TalkBack.
@@ -37,8 +40,8 @@ String chatTileTime(DateTime dateTime) {
   if (dayDelta == 0) return DateFormat('HH:mm').format(local);
   if (dayDelta == 1) return 'Yesterday';
   if (dayDelta > 1 && dayDelta < 7) return DateFormat('EEE').format(local);
-  if (local.year != now.year) return DateFormat('dd/MM/yyyy').format(local);
-  return DateFormat('dd/MM').format(local);
+  if (local.year != now.year) return DateFormat('d MMM y').format(local);
+  return DateFormat('d MMM').format(local);
 }
 
 /// Home list row (spec component set: ChatTile).
@@ -63,7 +66,7 @@ class ChatTile extends StatelessWidget {
     this.semanticSubtitle,
     this.onTap,
     this.onLongPress,
-    this.heroId,
+    this.chatId,
     this.flashKey,
     this.swipeRight,
     this.swipeLeft,
@@ -80,9 +83,8 @@ class ChatTile extends StatelessWidget {
   /// D-2: a swipe to the left (Home: pin / unpin).
   final ChatTileSwipeAction? swipeLeft;
 
-  /// Motion B3: the conversation id; its avatar (with badge) and name fly
-  /// to the chat's app bar.
-  final String? heroId;
+  /// The conversation id: names the row's swipe.
+  final String? chatId;
 
   /// Motion D1: a change (the newest message's time) flashes the row,
   /// cross-fades the preview and pops the badge. Null = never.
@@ -168,93 +170,89 @@ class ChatTile extends StatelessWidget {
                     minVerticalPadding: 0,
                     trailing: selected == null
                         ? null
-                        : Icon(
-                            selected!
-                                ? Icons.check_circle
-                                : Icons.radio_button_unchecked,
-                            size: 24,
-                            color: selected! ? t.accent : t.inkFaint,
-                          ),
-                    leading: _hero(
-                      heroId == null ? null : chatAvatarHeroTag(heroId!),
-                      Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          AppAvatar(
-                            url: avatarUrl,
-                            initials: nameInitials(title),
-                            radius: 20,
-                          ),
-                          if (isGroup)
-                            Positioned(
-                              right: -3,
-                              bottom: -3,
-                              child: Container(
-                                width: 17,
-                                height: 17,
-                                decoration: BoxDecoration(
-                                  color: t.bg,
-                                  shape: BoxShape.circle,
-                                  // B4: the A2 avatar ring colour.
-                                  border: Border.all(color: t.line),
-                                ),
-                                child: Icon(
-                                  Icons.group,
-                                  size: 9,
-                                  color: t.inkSoft,
-                                ),
+                        : CheckDisc(selected: selected!),
+                    leading: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        AppAvatar(
+                          url: avatarUrl,
+                          initials: nameInitials(title),
+                          radius: 20,
+                        ),
+                        if (isGroup)
+                          Positioned(
+                            right: -3,
+                            bottom: -3,
+                            child: Container(
+                              width: 17,
+                              height: 17,
+                              decoration: BoxDecoration(
+                                color: t.bg,
+                                shape: BoxShape.circle,
+                                // B4: the A2 avatar ring colour.
+                                border: Border.all(color: t.line),
                               ),
-                            )
-                          else if (isOnline == true)
-                            Positioned(
-                              right: -1,
-                              bottom: -1,
-                              child: Container(
-                                width: 11,
-                                height: 11,
-                                decoration: BoxDecoration(
-                                  color: t.success,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: t.surface,
-                                    width: 2.5,
-                                  ),
+                              child: Icon(
+                                AppIcons.groupOn,
+                                size: 10,
+                                color: t.inkSoft,
+                              ),
+                            ),
+                          )
+                        else if (isOnline == true)
+                          Positioned(
+                            right: -1,
+                            bottom: -1,
+                            child: Container(
+                              width: 11,
+                              height: 11,
+                              decoration: BoxDecoration(
+                                color: t.success,
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: t.surface,
+                                  width: 2.5,
                                 ),
                               ),
                             ),
-                        ],
-                      ),
+                          ),
+                      ],
                     ),
+                    // C24: the time stands on the name's own line.
                     title: Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
                       children: [
-                        if (isPinned) ...[
-                          Icon(Icons.push_pin, size: 12, color: t.inkFaint),
-                          const SizedBox(width: 4),
-                        ],
                         Expanded(
                           child: Row(
+                            // The small icons stand on that line too.
+                            crossAxisAlignment: CrossAxisAlignment.baseline,
+                            textBaseline: TextBaseline.alphabetic,
                             children: [
+                              if (isPinned) ...[
+                                Icon(
+                                  AppIcons.pinOn,
+                                  size: 13,
+                                  color: t.inkFaint,
+                                ),
+                                const SizedBox(width: 4),
+                              ],
                               Flexible(
-                                child: _hero(
-                                  heroId == null
-                                      ? null
-                                      : chatNameHeroTag(heroId!),
-                                  Text(
-                                    title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w700,
-                                      color: t.ink,
-                                    ),
+                                child: Text(
+                                  title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: AppType.body,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.ink,
                                   ),
                                 ),
                               ),
                               if (isMuted) ...[
                                 const SizedBox(width: 4),
                                 Icon(
-                                  Icons.notifications_off_outlined,
+                                  AppIcons.mute,
                                   key: const ValueKey('chat-tile-muted'),
                                   size: 13,
                                   color: t.inkFaint,
@@ -263,11 +261,12 @@ class ChatTile extends StatelessWidget {
                             ],
                           ),
                         ),
-                        if (time != null)
+                        if (time != null) ...[
+                          const SizedBox(width: 8),
                           Text(
                             time!,
                             style: TextStyle(
-                              fontSize: 11,
+                              fontSize: AppType.footnote,
                               fontWeight: unread
                                   ? FontWeight.w600
                                   : FontWeight.w400,
@@ -275,6 +274,7 @@ class ChatTile extends StatelessWidget {
                               color: unread ? t.ink : t.inkSoft,
                             ),
                           ),
+                        ],
                       ],
                     ),
                     subtitle: Row(
@@ -296,7 +296,7 @@ class ChatTile extends StatelessWidget {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 13,
+                                      fontSize: AppType.subheadline,
                                       fontWeight: unread
                                           ? FontWeight.w600
                                           : FontWeight.w400,
@@ -339,7 +339,7 @@ class ChatTile extends StatelessWidget {
     return ClipRRect(
       borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
       child: Dismissible(
-        key: ValueKey('chat-tile-swipe-${heroId ?? title}'),
+        key: ValueKey('chat-tile-swipe-${chatId ?? title}'),
         direction: right != null && left != null
             ? DismissDirection.horizontal
             : right != null
@@ -369,9 +369,6 @@ class ChatTile extends StatelessWidget {
       ),
     );
   }
-
-  static Widget _hero(String? tag, Widget child) =>
-      tag == null ? child : ChatHero(tag: tag, child: child);
 }
 
 class _SwipeBackground extends StatelessWidget {
@@ -392,7 +389,7 @@ class _SwipeBackground extends StatelessWidget {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            fontSize: 13,
+            fontSize: AppType.footnote,
             fontWeight: FontWeight.w600,
             color: t.accentText,
           ),

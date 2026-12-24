@@ -7,19 +7,27 @@ import 'package:just_audio/just_audio.dart';
 import 'package:open_file/open_file.dart';
 
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/format_utils.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_sheet.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../core/widgets/busy_spinner.dart';
+import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/skeleton.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../core/utils/media_utils.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../../infrastructure/services/media_gallery_service.dart';
 import '../../chat/message_offline_policy.dart';
 import '../../chat/providers/chat_provider.dart';
+import '../../chat/widgets/media_download.dart';
+import '../../chat/widgets/media_hero.dart';
+import '../../mascot/capy.dart' show CapyAct;
+import '../../media/providers/media_downloads_provider.dart';
+import '../../media/providers/media_viewer_providers.dart';
 import '../../media/screens/media_viewer_screen.dart';
 
 // ── Screen ────────────────────────────────────────────────────────────────────
@@ -33,26 +41,19 @@ class MediaDocsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     return DefaultTabController(
       length: 4,
+      animationDuration: motionOf(context, WarmPopTokens.motionBase),
       child: Scaffold(
-        appBar: pageAppBar(
-          context,
-          'Media & Docs',
-          bottom: const TabBar(
-            tabs: [
-              Tab(text: 'Photos'),
-              Tab(text: 'Videos'),
-              Tab(text: 'Voice'),
-              Tab(text: 'Docs'),
+        body: FloatingPage(
+          title: 'Media and docs',
+          below: const PillTabs(tabs: ['Photos', 'Videos', 'Voice', 'Docs']),
+          child: TabBarView(
+            children: [
+              _PhotosTab(conversationId: conversationId),
+              _VideosTab(conversationId: conversationId),
+              _VoiceTab(conversationId: conversationId),
+              _DocsTab(conversationId: conversationId),
             ],
           ),
-        ),
-        body: TabBarView(
-          children: [
-            _PhotosTab(conversationId: conversationId),
-            _VideosTab(conversationId: conversationId),
-            _VoiceTab(conversationId: conversationId),
-            _DocsTab(conversationId: conversationId),
-          ],
         ),
       ),
     );
@@ -73,7 +74,7 @@ String _formatDuration(dynamic raw) {
 
 String _formatDate(String iso) {
   try {
-    return DateFormat('MMM d, yyyy').format(DateTime.parse(iso).toLocal());
+    return DateFormat('d MMM y').format(DateTime.parse(iso).toLocal());
   } catch (_) {
     return iso;
   }
@@ -97,40 +98,71 @@ class _RowTile extends StatelessWidget {
 }
 
 TextStyle _rowTitle(BuildContext context) => TextStyle(
-  fontSize: 15,
-  height: 22 / 15,
+  fontSize: AppType.subheadline,
+  height: 22 / AppType.subheadline,
   fontWeight: FontWeight.w600,
   color: context.t.ink,
 );
 
 TextStyle _rowMeta(BuildContext context) =>
-    TextStyle(fontSize: 13, height: 18 / 13, color: context.t.inkSoft);
+    TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: context.t.inkSoft);
 
 IconData _docIcon(String fileName) {
   final ext = fileName.split('.').last.toLowerCase();
   return switch (ext) {
-    'pdf'                         => Icons.picture_as_pdf_outlined,
-    'doc' || 'docx'               => Icons.description_outlined,
-    'xls' || 'xlsx'               => Icons.table_chart_outlined,
-    'ppt' || 'pptx'               => Icons.slideshow_outlined,
-    'zip' || 'rar' || '7z' || 'gz'=> Icons.folder_zip_outlined,
-    'txt' || 'md'                 => Icons.text_snippet_outlined,
-    _                             => Icons.insert_drive_file_outlined,
+    'pdf'                         => AppIcons.documentPdf,
+    'doc' || 'docx'               => AppIcons.documentText,
+    'xls' || 'xlsx'               => AppIcons.documentTable,
+    'ppt' || 'pptx'               => AppIcons.documentSlides,
+    'zip' || 'rar' || '7z' || 'gz'=> AppIcons.documentZip,
+    'txt' || 'md'                 => AppIcons.documentPlain,
+    _                             => AppIcons.document,
   };
 }
 
-Widget _emptyState(BuildContext context, String label, IconData icon) => Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 56, color: context.t.inkFaint),
-          const SizedBox(height: 12),
-          Text(
-            label,
-            style: TextStyle(color: context.t.inkSoft, fontSize: 15),
+/// One tab: it runs up behind the title and the tabs. [gone] counts the items
+/// that are past their date, above the first one.
+class _TabList extends StatelessWidget {
+  const _TabList({
+    this.gone,
+    this.padding = EdgeInsets.zero,
+    required this.sliver,
+  });
+
+  final String? gone;
+  final EdgeInsets padding;
+  final Widget sliver;
+
+  @override
+  Widget build(BuildContext context) => CustomScrollView(
+    slivers: [
+      const SliverToBoxAdapter(child: TopRoom()),
+      if (gone case final gone?)
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
+            child: Text(gone, style: _rowMeta(context)),
           ),
-        ],
+        ),
+      SliverSafeArea(
+        top: false,
+        sliver: SliverPadding(padding: padding, sliver: sliver),
       ),
+    ],
+  );
+}
+
+/// [what] is the tab's own word; [gone] items are past their date and not on
+/// this phone.
+Widget _emptyState(String what, {int gone = 0, String? goneLabel}) =>
+    EmptyState(
+      title: gone == 0
+          ? 'No $what yet'
+          : mediaGoneCountCopy(gone, goneLabel!),
+      subtitle: gone == 0
+          ? '${what[0].toUpperCase()}${what.substring(1)} from this chat will '
+                'show up here.'
+          : 'There is no copy left on the server or on this phone.',
     );
 
 /// A tab's page did not load: plain copy and a Retry (never the exception).
@@ -141,33 +173,17 @@ class _LoadFailed extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final online = ref.watch(isOnlineProvider).valueOrNull ?? true;
-    final caption = TextStyle(color: context.t.inkSoft, fontSize: 13);
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.cloud_off_outlined, size: 56, color: context.t.inkFaint),
-            const SizedBox(height: 12),
-            Text(
-              "Couldn't load this chat's media.",
-              textAlign: TextAlign.center,
-              style: TextStyle(color: context.t.inkSoft, fontSize: 15),
-            ),
-            const SizedBox(height: 12),
-            Opacity(
-              opacity: online ? 1 : .38,
-              child: AppButton(
-                variant: AppButtonVariant.text,
-                onPressed: online
-                    ? () => ref.invalidate(mediaPageProvider(args))
-                    : null,
-                child: const Text('Retry'),
-              ),
-            ),
-            if (!online) Text(kOfflineActionHint, style: caption),
-          ],
+    return EmptyState(
+      act: CapyAct.worried,
+      title: "Couldn't load this chat's media",
+      subtitle: online ? kConnectionRetryCopy : kOfflineActionHint,
+      action: Opacity(
+        opacity: online ? 1 : .38,
+        child: AppButton(
+          onPressed: online
+              ? () => ref.invalidate(mediaPageProvider(args))
+              : null,
+          child: const Text('Retry'),
         ),
       ),
     );
@@ -177,8 +193,7 @@ class _LoadFailed extends ConsumerWidget {
 // ── Grid tile (photos + videos) ────────────────────────────────────────────────
 
 /// A single grid tile that watches its own thumbnail via [mediaFileProvider]
-/// (decrypted local file), and fetches the full file on tap before opening the
-/// viewer.
+/// (decrypted local file): blurred until the full file is on the phone.
 class _MediaGridTile extends ConsumerWidget {
   const _MediaGridTile({
     required this.conversationId,
@@ -204,7 +219,7 @@ class _MediaGridTile extends ConsumerWidget {
   Widget _broken(BuildContext context) => Container(
         color: mediaType == 'video' ? context.t.ink : context.t.surface2,
         child: Icon(
-          mediaType == 'video' ? Icons.videocam : Icons.broken_image,
+          mediaType == 'video' ? AppIcons.videoOn : AppIcons.photoGone,
           color: mediaType == 'video' ? context.t.inkFaint : context.t.inkSoft,
           size:  mediaType == 'video' ? 32 : 24,
         ),
@@ -235,59 +250,107 @@ class _MediaGridTile extends ConsumerWidget {
       mediaFileProvider(MediaRef(conversationId, serverId, thumb: true)),
     );
 
+    final fullRef = MediaRef(conversationId, serverId);
+    final full = watchFullMedia(ref, fullRef);
+    // C9a: the first tap downloads, the next one opens. Gone or locked for
+    // good, the viewer says why.
+    final missing = full.missing && full.ended == MediaBlobStatus.other;
+    final bytes = thumbAsync.valueOrNull?.fileSize;
+    final what = mediaType == 'video' ? kMediaRowVideoLabel : kMediaRowPhotoLabel;
+    void download() => downloadMedia(context, ref, [fullRef]);
+
     final thumbWidget = thumbAsync.when(
       loading: () => _placeholder(context),
       error:   (_, __) => _broken(context),
       data: (media) => media == null
           ? _broken(context)
-          : Image.file(
-              media.file,
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => _broken(context),
+          : full.asking
+          ? _placeholder(context)
+          : MediaReveal(
+              preview: media.file,
+              hidden: full.missing,
+              broken: _broken(context),
             ),
     );
 
-    return GestureDetector(
-      onTap: () => _open(context, ref),
-      child: mediaType == 'video'
-          ? Stack(
-              fit: StackFit.expand,
-              children: [
-                thumbWidget,
-                Center(
-                  child: Container(
-                    width: 32, height: 32,
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.55),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(Icons.play_arrow, color: Colors.white, size: 20),
-                  ),
-                ),
-                if (durationLabel != null && durationLabel != '0:00')
-                  Positioned(
-                    left: 4, bottom: 4,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+    return Semantics(
+      button: true,
+      label: !missing
+          ? 'Open ${what.toLowerCase()}'
+          : full.running
+          ? what
+          : notDownloadedLabel(what, bytes, failed: full.failed),
+      child: GestureDetector(
+        onTap: !missing
+            ? () => _open(context, ref)
+            : full.running
+            ? null
+            : download,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (mediaType == 'video')
+              thumbWidget
+            else
+              MediaHero(tag: heroTag, child: thumbWidget),
+            MediaPillSlot(
+              child: full.missing && full.ended == null
+                  ? null
+                  : missing
+                  ? MediaDownloadPill(
+                      what: what,
+                      label: null,
+                      download: full.download,
+                      onStart: download,
+                      onCancel: () => ref
+                          .read(mediaDownloadsProvider.notifier)
+                          .cancel([fullRef]),
+                    )
+                  : mediaType != 'video'
+                  ? null
+                  : Container(
+                      width: 32,
+                      height: 32,
                       decoration: BoxDecoration(
                         color: Colors.black.withValues(alpha: 0.55),
-                        borderRadius:
-                            BorderRadius.circular(WarmPopTokens.radiusPill),
+                        shape: BoxShape.circle,
                       ),
-                      child: Text(
-                        durationLabel!,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 11,
-                          height: 14 / 11,
-                          fontWeight: FontWeight.w600,
-                        ),
+                      child: const Icon(
+                        AppIcons.play,
+                        color: Colors.white,
+                        size: 20,
                       ),
                     ),
+            ),
+            if (durationLabel != null && durationLabel != '0:00')
+              Positioned(
+                left: 4,
+                bottom: 4,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 2,
                   ),
-              ],
-            )
-          : Hero(tag: heroTag, child: thumbWidget),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(
+                      WarmPopTokens.radiusPill,
+                    ),
+                  ),
+                  child: Text(
+                    durationLabel!,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: AppType.caption2,
+                      height: 14 / AppType.caption2,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -308,6 +371,25 @@ List<MediaRecord> _withoutDeleted(
   ];
 }
 
+/// C10: an item past its date is hidden only when it isn't on the phone.
+List<MediaRecord> _notExpired(
+  WidgetRef ref,
+  String conversationId,
+  List<MediaRecord> items,
+) => [
+  for (final r in items)
+    if (!isExpired(_expiresAt(r)) ||
+        ref
+                .watch(
+                  mediaFullLocalProvider(
+                    MediaRef(conversationId, r.getStringValue('message_id')),
+                  ),
+                )
+                .valueOrNull !=
+            null)
+      r,
+];
+
 // ── Photos tab ────────────────────────────────────────────────────────────────
 
 class _PhotosTab extends ConsumerWidget {
@@ -327,50 +409,44 @@ class _PhotosTab extends ConsumerWidget {
       ),
       data: (items) {
         if (items.isEmpty) {
-          return _emptyState(context, 'No photos yet', Icons.photo_outlined);
+          return _emptyState('photos');
         }
         final live = _withoutDeleted(ref, conversationId, items);
-        final visible = live.where((r) => !isExpired(_expiresAt(r))).toList();
+        final visible = _notExpired(ref, conversationId, live);
         final hiddenCount = live.length - visible.length;
         if (visible.isEmpty) {
-          return _emptyState(context, 'No photos yet', Icons.photo_outlined);
+          return _emptyState(
+            'photos',
+            gone: hiddenCount,
+            goneLabel: kMediaRowPhotoLabel,
+          );
         }
-        return Column(
-          children: [
-            if (hiddenCount > 0)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-                child: Text(
-                  '$hiddenCount expired item${hiddenCount == 1 ? '' : 's'} hidden',
-                  style: TextStyle(
-                      fontSize: 13, height: 18 / 13, color: context.t.inkSoft),
-                ),
-              ),
-            Expanded(
-              child: GridView.builder(
-          padding:     const EdgeInsets.all(4),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount:   3,
-            mainAxisSpacing:  2,
-            crossAxisSpacing: 2,
-          ),
-          itemCount: visible.length,
-          itemBuilder: (context, i) {
-            final r        = visible[i];
-            final serverId = r.getStringValue('message_id');
-            final created  = DateTime.tryParse(r.data['created']?.toString() ?? '') ?? DateTime.now();
-            return _MediaGridTile(
-              conversationId: conversationId,
-              serverId:       serverId,
-              heroTag:        'media_docs_${r.id}',
-              mediaType:      'image',
-              senderName:     kMediaRowPhotoLabel,
-              created:        created,
-            );
-          },
-        ),
+        return _TabList(
+          gone: hiddenCount == 0
+              ? null
+              : mediaGoneCountCopy(hiddenCount, kMediaRowPhotoLabel),
+          padding: const EdgeInsets.all(4),
+          sliver: SliverGrid.builder(
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount:   3,
+              mainAxisSpacing:  2,
+              crossAxisSpacing: 2,
             ),
-          ],
+            itemCount: visible.length,
+            itemBuilder: (context, i) {
+              final r        = visible[i];
+              final serverId = r.getStringValue('message_id');
+              final created  = DateTime.tryParse(r.data['created']?.toString() ?? '') ?? DateTime.now();
+              return _MediaGridTile(
+                conversationId: conversationId,
+                serverId:       serverId,
+                heroTag:        'media_docs_${r.id}',
+                mediaType:      'image',
+                senderName:     kMediaRowPhotoLabel,
+                created:        created,
+              );
+            },
+          ),
         );
       },
     );
@@ -396,53 +472,47 @@ class _VideosTab extends ConsumerWidget {
       ),
       data: (items) {
         if (items.isEmpty) {
-          return _emptyState(context, 'No videos yet', Icons.videocam_outlined);
+          return _emptyState('videos');
         }
         final live = _withoutDeleted(ref, conversationId, items);
-        final visible = live.where((r) => !isExpired(_expiresAt(r))).toList();
+        final visible = _notExpired(ref, conversationId, live);
         final hiddenCount = live.length - visible.length;
         if (visible.isEmpty) {
-          return _emptyState(context, 'No videos yet', Icons.videocam_outlined);
+          return _emptyState(
+            'videos',
+            gone: hiddenCount,
+            goneLabel: kMediaRowVideoLabel,
+          );
         }
-        return Column(
-          children: [
-            if (hiddenCount > 0)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-                child: Text(
-                  '$hiddenCount expired item${hiddenCount == 1 ? '' : 's'} hidden',
-                  style: TextStyle(
-                      fontSize: 13, height: 18 / 13, color: context.t.inkSoft),
-                ),
-              ),
-            Expanded(
-              child: GridView.builder(
-          padding:     const EdgeInsets.all(4),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount:   3,
-            mainAxisSpacing:  2,
-            crossAxisSpacing: 2,
-          ),
-          itemCount: visible.length,
-          itemBuilder: (context, i) {
-            final r        = visible[i];
-            final serverId = r.getStringValue('message_id');
-            final dur      = _formatDuration(r.data['duration_seconds']);
-            final created  = DateTime.tryParse(r.data['created']?.toString() ?? '') ?? DateTime.now();
-
-            return _MediaGridTile(
-              conversationId: conversationId,
-              serverId:       serverId,
-              heroTag:        'media_docs_${r.id}',
-              mediaType:      'video',
-              senderName:     kMediaRowVideoLabel,
-              created:        created,
-              durationLabel:  dur,
-            );
-          },
-        ),
+        return _TabList(
+          gone: hiddenCount == 0
+              ? null
+              : mediaGoneCountCopy(hiddenCount, kMediaRowVideoLabel),
+          padding: const EdgeInsets.all(4),
+          sliver: SliverGrid.builder(
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount:   3,
+              mainAxisSpacing:  2,
+              crossAxisSpacing: 2,
             ),
-          ],
+            itemCount: visible.length,
+            itemBuilder: (context, i) {
+              final r        = visible[i];
+              final serverId = r.getStringValue('message_id');
+              final dur      = _formatDuration(r.data['duration_seconds']);
+              final created  = DateTime.tryParse(r.data['created']?.toString() ?? '') ?? DateTime.now();
+
+              return _MediaGridTile(
+                conversationId: conversationId,
+                serverId:       serverId,
+                heroTag:        'media_docs_${r.id}',
+                mediaType:      'video',
+                senderName:     kMediaRowVideoLabel,
+                created:        created,
+                durationLabel:  dur,
+              );
+            },
+          ),
         );
       },
     );
@@ -468,46 +538,40 @@ class _VoiceTab extends ConsumerWidget {
       ),
       data: (items) {
         if (items.isEmpty) {
-          return _emptyState(context, 'No voice messages yet', Icons.mic_none_outlined);
+          return _emptyState('voice messages');
         }
         final live = _withoutDeleted(ref, conversationId, items);
-        final visible = live.where((r) => !isExpired(_expiresAt(r))).toList();
+        final visible = _notExpired(ref, conversationId, live);
         final hiddenCount = live.length - visible.length;
         if (visible.isEmpty) {
-          return _emptyState(context, 'No voice messages yet', Icons.mic_none_outlined);
+          return _emptyState(
+            'voice messages',
+            gone: hiddenCount,
+            goneLabel: kMediaRowVoiceLabel,
+          );
         }
-        return Column(
-          children: [
-            if (hiddenCount > 0)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-                child: Text(
-                  '$hiddenCount expired item${hiddenCount == 1 ? '' : 's'} hidden',
-                  style: TextStyle(
-                      fontSize: 13, height: 18 / 13, color: context.t.inkSoft),
-                ),
-              ),
-            Expanded(
-              child: ListView.separated(
-          itemCount:    visible.length,
-          separatorBuilder: (_, __) => const Divider(height: 1),
-          itemBuilder:  (context, i) {
-            final r        = visible[i];
-            final serverId = r.getStringValue('message_id');
-            final dur      = _formatDuration(r.data['duration_seconds']);
-            final date     = _formatDate(r.data['created']?.toString() ?? '');
-            return ListTile(
-              leading: _RowTile(Icons.mic_none_rounded),
-              title: Text(voiceMessageRowCopy(dur), style: _rowTitle(context)),
-              subtitle: Text(date, style: _rowMeta(context)),
-              trailing:
-                  Icon(Icons.play_circle_outline, color: context.t.inkSoft),
-              onTap: () => _playInSheet(context, conversationId, serverId, dur),
-            );
-          },
-        ),
-            ),
-          ],
+        return _TabList(
+          gone: hiddenCount == 0
+              ? null
+              : mediaGoneCountCopy(hiddenCount, kMediaRowVoiceLabel),
+          sliver: SliverList.separated(
+            itemCount:    visible.length,
+            separatorBuilder: (_, __) => const Divider(height: 1),
+            itemBuilder:  (context, i) {
+              final r        = visible[i];
+              final serverId = r.getStringValue('message_id');
+              final dur      = _formatDuration(r.data['duration_seconds']);
+              final date     = _formatDate(r.data['created']?.toString() ?? '');
+              return ListTile(
+                leading: _RowTile(AppIcons.mic),
+                title: Text(voiceMessageRowCopy(dur), style: _rowTitle(context)),
+                subtitle: Text(date, style: _rowMeta(context)),
+                trailing:
+                    Icon(AppIcons.play, color: context.t.inkSoft),
+                onTap: () => _playInSheet(context, conversationId, serverId, dur),
+              );
+            },
+          ),
         );
       },
     );
@@ -621,8 +685,8 @@ class _VoicePlaySheetState extends ConsumerState<_VoicePlaySheet> {
 
     final t = context.t;
     final caption = TextStyle(
-      fontSize: 13,
-      height: 18 / 13,
+      fontSize: AppType.footnote,
+      height: 18 / AppType.footnote,
       color: t.inkSoft,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
@@ -670,7 +734,7 @@ class _VoicePlaySheetState extends ConsumerState<_VoicePlaySheet> {
               width: 56,
               height: 56,
               child: Icon(
-                _playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                _playing ? AppIcons.pause : AppIcons.play,
                 size: 32,
                 color: t.onAccent,
               ),
@@ -691,15 +755,15 @@ class _VoicePlaySheetState extends ConsumerState<_VoicePlaySheet> {
                 color: t.surface2,
                 borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
               ),
-              child: Icon(Icons.mic_none_rounded, color: t.inkSoft),
+              child: Icon(AppIcons.mic, color: t.inkSoft),
             ),
             const SizedBox(width: 12),
             Expanded(
               child: Text(
                 kMediaRowVoiceLabel,
                 style: TextStyle(
-                  fontSize: 16,
-                  height: 22 / 16,
+                  fontSize: AppType.body,
+                  height: 22 / AppType.body,
                   fontWeight: FontWeight.w600,
                   color: t.ink,
                 ),
@@ -751,52 +815,46 @@ class _DocsTab extends ConsumerWidget {
       ),
       data: (items) {
         if (items.isEmpty) {
-          return _emptyState(context, 'No documents yet', Icons.folder_open_outlined);
+          return _emptyState('documents');
         }
         final live = _withoutDeleted(ref, conversationId, items);
-        final visible = live.where((r) => !isExpired(_expiresAt(r))).toList();
+        final visible = _notExpired(ref, conversationId, live);
         final hiddenCount = live.length - visible.length;
         if (visible.isEmpty) {
-          return _emptyState(context, 'No documents yet', Icons.folder_open_outlined);
+          return _emptyState(
+            'documents',
+            gone: hiddenCount,
+            goneLabel: kMediaRowDocumentLabel,
+          );
         }
-        return Column(
-          children: [
-            if (hiddenCount > 0)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-                child: Text(
-                  '$hiddenCount expired item${hiddenCount == 1 ? '' : 's'} hidden',
-                  style: TextStyle(
-                      fontSize: 13, height: 18 / 13, color: context.t.inkSoft),
-                ),
-              ),
-            Expanded(
-              child: ListView.separated(
-          itemCount:    visible.length,
-          separatorBuilder: (_, __) => const Divider(height: 1),
-          itemBuilder:  (context, i) {
-            final r        = visible[i];
-            final serverId = r.getStringValue('message_id');
-            final fileName =
-                r.data['file_name']?.toString() ?? kMediaRowDocumentLabel;
-            final size     =
-                formatFileSize(r.data['file_size'], bytesUnitSpaced: false);
-            final date     = _formatDate(r.data['created']?.toString() ?? '');
-            return ListTile(
-              leading: _RowTile(_docIcon(fileName)),
-              title:    Text(fileName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: _rowTitle(context)),
-              subtitle: Text('$size · $date', style: _rowMeta(context)),
-              trailing:
-                  Icon(Icons.download_outlined, color: context.t.inkSoft),
-              onTap:    () => _openDoc(context, ref, serverId),
-            );
-          },
-        ),
-            ),
-          ],
+        return _TabList(
+          gone: hiddenCount == 0
+              ? null
+              : mediaGoneCountCopy(hiddenCount, kMediaRowDocumentLabel),
+          sliver: SliverList.separated(
+            itemCount:    visible.length,
+            separatorBuilder: (_, __) => const Divider(height: 1),
+            itemBuilder:  (context, i) {
+              final r        = visible[i];
+              final serverId = r.getStringValue('message_id');
+              final fileName =
+                  r.data['file_name']?.toString() ?? kMediaRowDocumentLabel;
+              final size     =
+                  formatFileSize(r.data['file_size'], bytesUnitSpaced: false);
+              final date     = _formatDate(r.data['created']?.toString() ?? '');
+              return ListTile(
+                leading: _RowTile(_docIcon(fileName)),
+                title:    Text(fileName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: _rowTitle(context)),
+                subtitle: Text('$size · $date', style: _rowMeta(context)),
+                trailing:
+                    Icon(AppIcons.save, color: context.t.inkSoft),
+                onTap:    () => _openDoc(context, ref, serverId),
+              );
+            },
+          ),
         );
       },
     );

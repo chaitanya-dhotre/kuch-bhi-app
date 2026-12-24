@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../theme/app_icons.dart';
 import '../theme/tokens.dart';
 
 /// Registry R21: the camera disc that marks an avatar as pickable.
@@ -8,7 +9,7 @@ import '../theme/tokens.dart';
 /// camera glyph (calm-rest A4: not marigold).
 /// The four call sites (Google onboarding, Edit profile, New group, Group
 /// info) used to hand-build this; the glyph now agrees everywhere — Group
-/// info used `Icons.camera_alt`, the other three `camera_alt_outlined`
+/// info used `AppIcons.camera`, the other three `camera_alt_outlined`
 /// (registry decision D3: promote, one badge).
 ///
 /// The badge is only the disc: each caller keeps its own `Positioned` and
@@ -34,7 +35,7 @@ class PhotoPickerBadge extends StatelessWidget {
           shape: BoxShape.circle,
           border: Border.all(color: t.bg, width: 2),
         ),
-        child: Icon(Icons.camera_alt_outlined, size: 16, color: t.ink),
+        child: Icon(AppIcons.camera, size: 16, color: t.ink),
       ),
     );
   }

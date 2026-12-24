@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/theme/app_type.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/utils/app_haptic.dart';
 import '../../domain/entities/message.dart';
@@ -110,10 +111,13 @@ class _UnknownStickerBubble extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text('Sticker', style: TextStyle(fontSize: 15, color: t.ink)),
+            Text('Sticker', style: TextStyle(fontSize: AppType.subheadline, color: t.ink)),
             Text(
               'Update Kuch Bhi to see it',
-              style: TextStyle(fontSize: 13, color: t.inkSoft),
+              style: TextStyle(
+                fontSize: AppType.footnote,
+                color: ChatBubbleFrame.softInk(context, isMine: isMine),
+              ),
             ),
           ],
         ),

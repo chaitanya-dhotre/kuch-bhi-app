@@ -7,16 +7,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
+import '../../../core/theme/page_motion.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_chip.dart';
+import '../../../core/widgets/check_disc.dart';
 import '../../../core/widgets/empty_state.dart';
+import '../../../core/widgets/first_line_icon.dart';
 import '../../mascot/capy.dart';
 import '../../../core/widgets/search_field.dart';
 import '../../../core/widgets/skeleton.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../core/widgets/photo_picker_badge.dart';
+import '../../../core/widgets/status_banner.dart';
 import '../../../features/home/screens/add_friend_screen.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../../data/local/database/app_database.dart';
@@ -163,7 +169,7 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
         }
         if (context.mounted) {
           Navigator.of(context).pushAndRemoveUntil(
-            MaterialPageRoute(builder: (_) => ChatScreen(conversation: Conversation(
+            KbPageRoute(builder: (_) => ChatScreen(conversation: Conversation(
               id: convId,
               type: 'group',
               name: groupName,
@@ -232,47 +238,44 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
       },
       child: Scaffold(
         backgroundColor: t.bg,
-        appBar: _appBar(t),
-        body: Column(
-          children: [
-            _OfflineStrip(visible: !online),
-            Expanded(
-              child: _onStep2
-                  ? _buildStep2(context, friendsAsync, online)
-                  : _buildStep1(context, friendsAsync, online),
-            ),
+        body: FloatingPage(
+          title: 'New group',
+          leading: _creating
+              ? const FloatingButton(
+                  icon: AppIcons.back,
+                  tooltip: 'Back',
+                  onPressed: null,
+                )
+              : null,
+          actions: [
+            if (!_onStep2)
+              FloatingSurface(
+                child: Container(
+                  height: kFloatingSize,
+                  // 16 around the word, with the button's own 12.
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: AppButton(
+                    variant: AppButtonVariant.text,
+                    onPressed: _selectedIds.isEmpty
+                        ? null
+                        : () => setState(() => _onStep2 = true),
+                    child: const Text('Next'),
+                  ),
+                ),
+              ),
           ],
+          below: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              OfflineNote(visible: !online),
+              if (!_onStep2) ..._pickers(friendsAsync.valueOrNull),
+            ],
+          ),
+          child: _onStep2
+              ? _buildStep2(context, friendsAsync, online)
+              : _buildStep1(context, friendsAsync, online),
         ),
       ),
-    );
-  }
-
-  /// One app bar for both steps (A1/J5): the title is **New Group**.
-  PreferredSizeWidget _appBar(ColorTokens t) {
-    return pageAppBar(
-      context,
-      'New Group',
-      leading: _onStep2
-          ? IconButton(
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              onPressed:
-                  _creating ? null : () => setState(() => _onStep2 = false),
-              icon: Icon(Icons.arrow_back, color: t.ink),
-            )
-          : null,
-      actions: [
-        if (!_onStep2)
-          SizedBox(
-            height: 48,
-            child: AppButton(
-              variant: AppButtonVariant.text,
-              onPressed: _selectedIds.isEmpty
-                  ? null
-                  : () => setState(() => _onStep2 = true),
-              child: const Text('Next'),
-            ),
-          ),
-      ],
     );
   }
 
@@ -292,6 +295,7 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
         child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
         children: [
+          const TopRoom(),
           for (var i = 0; i < 6; i++)
             const Padding(
               padding: EdgeInsets.only(bottom: 16),
@@ -322,8 +326,8 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
     // H1: R7 error state — no `$e`, and the app bar stays reachable.
     if (friendsAsync.hasError && friendsAsync.valueOrNull == null) {
       return EmptyState(
-        mood: CapyMood.worried,
-        title: kLoadFriendsFailedCopy,
+        act: CapyAct.worried,
+        title: "Couldn't load friends",
         subtitle: kConnectionRetryCopy,
         action: AppButton(
           onPressed: () => ref.invalidate(friendshipsProvider),
@@ -353,113 +357,103 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
                 f.friend.username.toLowerCase().contains(query))
             .toList();
 
-    return Column(
-      children: [
-        // D6: always mounted, so the last chip can leave. The strip grows
-        // instead of popping in, so the list below slides rather than jumps
-        // under a second tap (break-ui 2026-11-18).
-        AnimatedSize(
-          duration: MediaQuery.disableAnimationsOf(context)
-              ? Duration.zero
-              : WarmPopTokens.motionEnter,
-          curve: WarmPopTokens.curveEnter,
-          alignment: Alignment.topCenter,
-          child: _SelectedChips(
-            friends: friends,
-            selectedIds: {..._selectedIds},
-            onRemove: (id) => setState(() => _selectedIds.remove(id)),
-          ),
-        ),
-        if (friends.length > 8)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: SearchField(
-              controller: _searchController,
-              hint: 'Search friends',
-              onChanged: (value) => setState(() => _searchQuery = value),
-            ),
-          ),
-        Expanded(
-          child: visible.isEmpty
-              ? EmptyState(
-                  withMascot: false,
-                  title: 'No friends match',
-                  subtitle: 'Try a different name.',
-                )
-              : ListView.builder(
-                  itemCount: visible.length,
-                  itemBuilder: (_, i) {
-                    final f = visible[i];
-                    final selected = _selectedIds.contains(f.friend.id);
-                    final name = _friendName(f);
-                    return Semantics(
-                      container: true,
-                      button: true,
-                      checked: selected,
-                      label: name,
-                      excludeSemantics: true,
-                      onTap: () => _toggleFriend(f.friend.id),
-                      child: InkWell(
-                        onTap: () => _toggleFriend(f.friend.id),
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 56),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 8,
-                            ),
-                            child: Row(
+    return visible.isEmpty
+        ? EmptyState(
+            act: CapyAct.rest,
+            title: 'No friends match',
+            subtitle: 'Try a different name.',
+          )
+        : ListView.builder(
+            itemCount: visible.length,
+            itemBuilder: (_, i) {
+              final f = visible[i];
+              final selected = _selectedIds.contains(f.friend.id);
+              final name = _friendName(f);
+              return Semantics(
+                container: true,
+                button: true,
+                checked: selected,
+                label: name,
+                excludeSemantics: true,
+                onTap: () => _toggleFriend(f.friend.id),
+                child: InkWell(
+                  onTap: () => _toggleFriend(f.friend.id),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 56),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        children: [
+                          CheckDisc(selected: selected),
+                          const SizedBox(width: 12),
+                          AppAvatar(
+                            url: f.friend.avatarUrl,
+                            initials: initialsOf(name),
+                            radius: 20,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment:
+                                  CrossAxisAlignment.start,
                               children: [
-                                _checkCircle(selected),
-                                const SizedBox(width: 12),
-                                AppAvatar(
-                                  url: f.friend.avatarUrl,
-                                  initials: initialsOf(name),
-                                  radius: 20,
+                                Text(
+                                  name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: AppType.body,
+                                    height: 22 / AppType.body,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.ink,
+                                  ),
                                 ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 16,
-                                          height: 1.375,
-                                          fontWeight: FontWeight.w600,
-                                          color: t.ink,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        '@${f.friend.username.trim()}',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 13,
-                                          height: 1.38,
-                                          color: t.inkSoft,
-                                        ),
-                                      ),
-                                    ],
+                                const SizedBox(height: 4),
+                                Text(
+                                  '@${f.friend.username.trim()}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: AppType.subheadline,
+                                    height: 20 / AppType.subheadline,
+                                    color: t.inkSoft,
                                   ),
                                 ),
                               ],
                             ),
                           ),
-                        ),
+                        ],
                       ),
-                    );
-                  },
+                    ),
+                  ),
                 ),
-        ),
-      ],
-    );
+              );
+            },
+          );
   }
+
+  /// Stays under the title: who is picked, and the search in a long list.
+  List<Widget> _pickers(List<Friendship>? friends) => [
+    if (friends != null && friends.isNotEmpty)
+      // D6: always mounted, so the last chip can leave.
+      _SelectedChips(
+        friends: friends,
+        selectedIds: {..._selectedIds},
+        onRemove: (id) => setState(() => _selectedIds.remove(id)),
+      ),
+    if (friends != null && friends.length > 8)
+      Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+        child: SearchField(
+          controller: _searchController,
+          hint: 'Search friends',
+          onChanged: (value) => setState(() => _searchQuery = value),
+        ),
+      ),
+  ];
 
   void _toggleFriend(String id) {
     setState(() {
@@ -477,24 +471,6 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
     final handle = f.friend.username.trim();
     if (handle.isNotEmpty) return '@$handle';
     return 'Unknown';
-  }
-
-  /// The round accent check (H2) — accent is a FILL, never text (C4).
-  Widget _checkCircle(bool selected) {
-    final t = context.t;
-    return Container(
-      width: 24,
-      height: 24,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: selected ? t.accent : null,
-        border: Border.all(
-          color: selected ? t.accent : t.line,
-          width: 1.5,
-        ),
-      ),
-      child: selected ? Icon(Icons.check, size: 16, color: t.onAccent) : null,
-    );
   }
 
   // ── Step 2: group info ─────────────────────────────────────────
@@ -523,6 +499,7 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
+          const TopRoom(),
           // J5: R1 radius 48 + camera badge, 96dp disc is the hit target.
           Semantics(
             container: true,
@@ -556,15 +533,15 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
             readOnly: _creating,
             textCapitalization: TextCapitalization.words,
             onChanged: (_) => setState(() {}),
-            style: TextStyle(fontSize: 15, color: t.ink),
+            style: TextStyle(fontSize: AppType.body, color: t.ink),
             decoration: InputDecoration(
               labelText: 'Group name',
               hintText: 'Enter group name…',
-              labelStyle: TextStyle(fontSize: 13, color: t.inkSoft),
-              hintStyle: TextStyle(fontSize: 15, color: t.inkFaint),
+              labelStyle: TextStyle(fontSize: AppType.footnote, color: t.inkSoft),
+              hintStyle: TextStyle(fontSize: AppType.body, color: t.inkFaint),
               counterStyle: TextStyle(
-                fontSize: 13,
-                height: 18 / 13,
+                fontSize: AppType.footnote,
+                height: 18 / AppType.footnote,
                 color: t.inkSoft,
               ),
               enabledBorder: OutlineInputBorder(
@@ -588,7 +565,7 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
           Text(
             '${_selectedIds.length} member'
             '${_selectedIds.length == 1 ? '' : 's'} selected',
-            style: TextStyle(fontSize: 13, height: 1.38, color: t.inkSoft),
+            style: TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft),
           ),
 
           if (_error != null) ...[
@@ -605,14 +582,17 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(Icons.error_outline, size: 18, color: t.error),
+                  FirstLineIcon(
+                    lineHeight: 18,
+                    child: Icon(AppIcons.error, size: 18, color: t.error),
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       _error!,
                       style: TextStyle(
-                        fontSize: 13,
-                        height: 1.4,
+                        fontSize: AppType.footnote,
+                        height: 18 / AppType.footnote,
                         color: t.ink,
                       ),
                     ),
@@ -633,7 +613,7 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
                   : () => _createGroup(friends),
               busy: _creating,
               expanded: true,
-              child: Text(_creating ? 'Creating…' : 'Create Group'),
+              child: Text(_creating ? 'Creating…' : 'Create group'),
             ),
           ),
           if (!online)
@@ -644,8 +624,8 @@ class _CreateGroupScreenState extends ConsumerState<CreateGroupScreen> {
                 child: Text(
                   kOfflineActionHint,
                   style: TextStyle(
-                    fontSize: 13,
-                    height: 18 / 13,
+                    fontSize: AppType.footnote,
+                    height: 18 / AppType.footnote,
                     color: t.inkSoft,
                   ),
                 ),
@@ -690,24 +670,38 @@ class _SelectedChipsState extends State<_SelectedChips> {
 
   @override
   Widget build(BuildContext context) {
-    final t = context.t;
     final selected = widget.friends
         .where((f) =>
             widget.selectedIds.contains(f.friend.id) ||
             _leaving.contains(f.friend.id))
         .toList();
-    if (selected.isEmpty) return const SizedBox.shrink();
+    // Always as tall as with chips in it: picking the first friend moved the
+    // list down, and a quick second tap hit the wrong one.
+    if (selected.isEmpty) {
+      return Container(
+        height: 56,
+        padding: const EdgeInsets.symmetric(horizontal: 28),
+        alignment: AlignmentDirectional.centerStart,
+        child: Text(
+          'Pick friends to add',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: AppType.footnote,
+            height: 18 / AppType.footnote,
+            color: context.t.inkSoft,
+          ),
+        ),
+      );
+    }
 
-    // H3/H5: a plain strip on bg with a bottom line, scrolling horizontally
-    // past one row (Material Chip + surfaceContainerHighest are gone).
-    return Container(
+    // H3/H5: a plain strip under the title, scrolling sideways past one row.
+    return SizedBox(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      decoration: BoxDecoration(
-        border: Border(bottom: BorderSide(color: t.line)),
-      ),
+      height: 56,
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 0),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -733,7 +727,8 @@ class _SelectedChipsState extends State<_SelectedChips> {
     final t = context.t;
     final name = _label(f);
     final initials = initialsOf(name);
-    // K2: the 48dp outer target owns the tap; the 36h pill is decorative.
+    // K2: a 48dp target around the 36h pill. C18: only the pill reacts to a
+    // press; the space around it just taps.
     return SizedBox(
       height: 48,
       child: Semantics(
@@ -742,35 +737,43 @@ class _SelectedChipsState extends State<_SelectedChips> {
         label: 'Remove $name',
         excludeSemantics: true,
         onTap: () => onRemove(f.friend.id),
-        child: InkWell(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
           onTap: () => onRemove(f.friend.id),
           child: Center(
-            child: IgnorePointer(
-              // D6: the R4 unselected look; a chosen chip is not marigold.
-              child: AppChip(
-                onTap: () {},
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    AppAvatar(
-                      url: f.friend.avatarUrl,
-                      initials: initials,
-                      radius: 14,
-                    ),
-                    const SizedBox(width: 8),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 140),
-                      child: Text(
-                        name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 13, color: t.ink),
+            // D6: the R4 unselected look; a chosen chip is not marigold.
+            child: AppChip(
+              // The 28 dp photo sits 4 dp from the round end, as it does
+              // from the top and the bottom.
+              padding: const EdgeInsets.fromLTRB(4, 0, 10, 0),
+              onTap: () => onRemove(f.friend.id),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  AppAvatar(
+                    url: f.friend.avatarUrl,
+                    initials: initials,
+                    radius: 14,
+                  ),
+                  const SizedBox(width: 6),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 140),
+                    child: Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: AppType.footnote,
+                        height: 18 / AppType.footnote,
+                        // Even leading: level with the photo and the cross.
+                        leadingDistribution: TextLeadingDistribution.even,
+                        color: t.ink,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Icon(Icons.close, size: 16, color: t.inkSoft),
-                  ],
-                ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(AppIcons.close, size: 14, color: t.inkSoft),
+                ],
               ),
             ),
           ),
@@ -788,7 +791,7 @@ class _SelectedChipsState extends State<_SelectedChips> {
   }
 }
 
-/// D6: a chip pops in from scale 0.6 on `springSoft` and leaves in
+/// D6: a chip pops in from scale 0.6 on `springPop` and leaves in
 /// `motionPress`. Under reduced motion it is simply there or gone.
 class _ChipPop extends StatefulWidget {
   const _ChipPop({
@@ -818,7 +821,7 @@ class _ChipPopState extends State<_ChipPop>
     super.didChangeDependencies();
     if (_started) return;
     _started = true;
-    springTo(context, _c, WarmPopTokens.springSoft);
+    springTo(context, _c, WarmPopTokens.springPop);
   }
 
   @override
@@ -833,7 +836,7 @@ class _ChipPopState extends State<_ChipPop>
           )
           .then((_) => widget.onGone());
     } else if (!widget.leaving && old.leaving) {
-      springTo(context, _c, WarmPopTokens.springSoft, from: _c.value);
+      springTo(context, _c, WarmPopTokens.springPop, from: _c.value);
     }
   }
 
@@ -865,46 +868,4 @@ class _Clamp01 extends Animatable<double> {
 
   @override
   double transform(double t) => t.clamp(0.0, 1.0);
-}
-
-
-class _OfflineStrip extends StatelessWidget {
-  const _OfflineStrip({required this.visible});
-
-  final bool visible;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.t;
-    return AnimatedSwitcher(
-      duration: motionOf(context, WarmPopTokens.motionBase),
-      child: visible
-          ? Semantics(
-              key: const ValueKey('create-group-offline-strip'),
-              container: true,
-              label: kOfflineActionsCopy,
-              child: Container(
-                width: double.infinity,
-                color: t.accentSoft,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.cloud_off_outlined, size: 18, color: t.inkSoft),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        kOfflineActionsCopy,
-                        style: TextStyle(fontSize: 13, color: t.ink),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : const SizedBox.shrink(key: ValueKey('create-group-online-space')),
-    );
-  }
 }

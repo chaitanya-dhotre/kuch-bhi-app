@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/tokens.dart';
+import '../theme/app_type.dart';
+import 'first_line_icon.dart';
 
 class SettingsTile extends StatelessWidget {
   const SettingsTile(
@@ -27,6 +29,11 @@ class SettingsTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = context.t;
+    final sub = TextStyle(
+      fontSize: AppType.footnote,
+      height: 18 / AppType.footnote,
+      color: t.inkSoft,
+    );
     return InkWell(
       onTap: onTap,
       child: ConstrainedBox(
@@ -35,36 +42,59 @@ class SettingsTile extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           child: Row(
             children: [
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: t.surface2,
-                  borderRadius: BorderRadius.circular(WarmPopTokens.radiusSm),
-                ),
-                child: Icon(icon,
-                    size: 19, color: destructive ? t.error : t.ink),
-              ),
-              const SizedBox(width: 16),
+              // The well lines up with the title when the lines under it wrap;
+              // a short text sits in the middle of the well.
               Expanded(
-                child: Column(
+                child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Text(title,
-                        style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                            color: destructive ? t.ink : null)),
-                    if (subtitleWidget != null)
-                      DefaultTextStyle.merge(
-                          style: TextStyle(
-                              fontSize: 13, height: 18 / 13, color: t.inkSoft),
-                          child: subtitleWidget!)
-                    else if (subtitle != null)
-                      Text(subtitle!,
-                          style: TextStyle(
-                              fontSize: 13, height: 18 / 13, color: t.inkSoft)),
+                    FirstLineIcon(
+                      lineHeight: 22,
+                      child: Container(
+                        width: 36,
+                        height: 36,
+                        decoration: BoxDecoration(
+                          color: t.surface2,
+                          borderRadius: BorderRadius.circular(
+                            WarmPopTokens.radiusSm,
+                          ),
+                        ),
+                        child: Icon(
+                          icon,
+                          size: 20,
+                          color: destructive ? t.error : t.ink,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 36),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              title,
+                              style: TextStyle(
+                                fontSize: AppType.body,
+                                height: 22 / AppType.body,
+                                fontWeight: FontWeight.w600,
+                                color: destructive ? t.ink : null,
+                              ),
+                            ),
+                            if (subtitleWidget != null)
+                              DefaultTextStyle.merge(
+                                style: sub,
+                                child: subtitleWidget!,
+                              )
+                            else if (subtitle != null)
+                              Text(subtitle!, style: sub),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),

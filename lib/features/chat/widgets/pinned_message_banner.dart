@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../voice_body.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -8,6 +10,8 @@ import '../providers/album_provider.dart';
 import '../chat_run_grouping.dart' show albumLabel;
 import '../../../core/constants/app_strings.dart';
 import '../../../core/theme/tokens.dart';
+import 'chat_look_scope.dart';
+import 'kind_label.dart';
 import 'message_body_text.dart';
 import '../providers/message_body_provider.dart';
 import '../../stickers/sticker_widgets.dart';
@@ -39,23 +43,23 @@ class _PinnedMessageBannerState extends ConsumerState<PinnedMessageBanner> {
     final body = msg.decryptedBody ?? '';
     switch (msg.type) {
       case 'image':
-        return kPreviewPhotoLabel;
+        return kMediaRowPhotoLabel;
       case 'video':
-        return body.isNotEmpty ? '🎬 Video · $body' : kPreviewVideoLabel;
+        return body.isNotEmpty ? 'Video · $body' : kMediaRowVideoLabel;
       case 'voice':
         final dur = voiceBodyText(body);
         return dur.isNotEmpty && dur != kMediaRowVoiceLabel
-            ? '🎤 Voice message · $dur'
-            : kPreviewVoiceLabel;
+            ? '$kMediaRowVoiceLabel · $dur'
+            : kMediaRowVoiceLabel;
       case 'document':
-        return body.isNotEmpty ? '📎 $body' : kPreviewDocumentLabel;
+        return body.isNotEmpty ? body : kMediaRowDocumentLabel;
       default:
         return 'New message';
     }
   }
 
   Widget _previewWidget(BuildContext context, Message msg) {
-    final previewStyle = TextStyle(fontSize: 12, color: context.t.inkSoft);
+    final previewStyle = TextStyle(fontSize: AppType.caption1, color: context.t.inkSoft);
     final terminal =
         msg.decryptState == 'key_missing' || msg.decryptState == 'failed';
 
@@ -74,10 +78,9 @@ class _PinnedMessageBannerState extends ConsumerState<PinnedMessageBanner> {
         ? albumRows
         : null;
     if (album != null && (msg.type == 'image' || msg.type == 'video')) {
-      return Text(
+      return KindLabel(
+        kindIcon('album'),
         albumLabel(album),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
         style: previewStyle,
       );
     }
@@ -117,10 +120,9 @@ class _PinnedMessageBannerState extends ConsumerState<PinnedMessageBanner> {
       );
     }
 
-    return Text(
+    return KindLabel(
+      kindIcon(msg.type),
       _previewForBanner(msg),
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
       style: previewStyle,
     );
   }
@@ -149,7 +151,7 @@ class _PinnedMessageBannerState extends ConsumerState<PinnedMessageBanner> {
             ),
             child: Row(
               children: [
-                Icon(Icons.push_pin, size: 14, color: context.t.accent),
+                Icon(AppIcons.pinOn, size: 14, color: context.t.accentText),
                 const SizedBox(width: 8),
                 Expanded(
                   child: InkWell(
@@ -166,12 +168,15 @@ class _PinnedMessageBannerState extends ConsumerState<PinnedMessageBanner> {
                             semanticsLabel:
                                 'Pinned message ${currentIndex + 1} of ${messages.length}',
                             style: TextStyle(
-                              fontSize: 11,
+                              fontSize: AppType.caption2,
                               fontWeight: FontWeight.w600,
-                              color: context.t.accent,
+                              color: context.t.accentText,
                             ),
                           ),
-                          _previewWidget(context, msg),
+                          HiddenContent(
+                            as: HiddenAs.bars,
+                            child: _previewWidget(context, msg),
+                          ),
                         ],
                       ),
                     ),
@@ -191,7 +196,7 @@ class _PinnedMessageBannerState extends ConsumerState<PinnedMessageBanner> {
                         setState(() => _index = (_index + 1) % messages.length);
                       }
                     },
-                    icon: const Icon(Icons.keyboard_arrow_down, size: 20),
+                    icon: const Icon(AppIcons.chevronDown, size: 20),
                   ),
               ],
             ),

@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:open_file/open_file.dart';
 
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/format_utils.dart';
 import '../../../core/widgets/app_toast.dart';
@@ -14,6 +16,7 @@ import '../providers/chat_provider.dart';
 import 'expiry_badge.dart';
 import 'media_retry.dart';
 import 'media_upload_disc.dart';
+import 'why_sheet.dart';
 
 /// E4: "PDF · 2.4 MB": the extension, else the mime subtype, else "File".
 String _formatType(String fileName, String? mimeType) {
@@ -28,13 +31,13 @@ String _formatType(String fileName, String? mimeType) {
 IconData _docIcon(String fileName) {
   final ext = fileName.split('.').last.toLowerCase();
   return switch (ext) {
-    'pdf' => Icons.picture_as_pdf_outlined,
-    'doc' || 'docx' => Icons.description_outlined,
-    'xls' || 'xlsx' => Icons.table_chart_outlined,
-    'ppt' || 'pptx' => Icons.slideshow_outlined,
-    'zip' || 'rar' || '7z' || 'gz' => Icons.folder_zip_outlined,
-    'txt' || 'md' => Icons.text_snippet_outlined,
-    _ => Icons.insert_drive_file_outlined,
+    'pdf' => AppIcons.documentPdf,
+    'doc' || 'docx' => AppIcons.documentText,
+    'xls' || 'xlsx' => AppIcons.documentTable,
+    'ppt' || 'pptx' => AppIcons.documentSlides,
+    'zip' || 'rar' || '7z' || 'gz' => AppIcons.documentZip,
+    'txt' || 'md' => AppIcons.documentPlain,
+    _ => AppIcons.document,
   };
 }
 
@@ -87,13 +90,9 @@ class _DocumentMessageBubbleState extends ConsumerState<DocumentMessageBubble> {
 
   @override
   Widget build(BuildContext context) {
-    // Purged on the server for sure: no download, no retry.
-    final gone = isPastRetention('document', widget.createdAt);
-    final mediaAsync = gone
-        ? const AsyncData(null)
-        : ref.watch(
-            mediaFileProvider(MediaRef(widget.conversationId, widget.serverId)),
-          );
+    final mediaAsync = ref.watch(
+      mediaFileProvider(MediaRef(widget.conversationId, widget.serverId)),
+    );
     final t = context.t;
     return ChatBubbleFrame(
       isMine: widget.isMine,
@@ -104,82 +103,75 @@ class _DocumentMessageBubbleState extends ConsumerState<DocumentMessageBubble> {
         loading: () => _loadingRow(),
         error: (_, __) => _retryTile(),
         data: (media) {
-          if (gone) return _expired();
-          if (media == null) return _retryTile();
+          // C10: a file that loaded is on the phone, whatever its date.
+          if (media == null) {
+            return isPastRetention('document', widget.createdAt)
+                ? _expired()
+                : _retryTile();
+          }
           final fileName = media.fileName ?? 'file';
           final size = formatFileSize(
             media.file.existsSync() ? media.file.lengthSync() : 0,
             bytesUnitSpaced: true,
           );
           final type = _formatType(fileName, media.mimeType);
-          final expiresAt = media.expiresAt;
-
-          if (isExpired(expiresAt)) return _expired();
-
-          final expiryLabel = compactExpiryLabel(expiresAt);
-          return Stack(
-            clipBehavior: Clip.none,
-            children: [
-              Semantics(
-                button: true,
-                label: 'Open document $fileName',
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(WarmPopTokens.radiusSm),
-                  onTap: () => _open(media),
-                  child: Row(
-                    children: [
-                      _DocTile(
-                        child: widget.localId != null
-                            ? MediaUploadControl(
-                                localId: widget.localId!,
-                                status: widget.status,
-                                kind: 'Document',
-                                size: ChatBubbleGeometry.leadingSize,
-                              )
-                            : _isDownloading
-                            ? BusySpinner(
-                                size: 20,
-                                strokeWidth: 2,
-                                color: t.ink,
-                              )
-                            : Icon(_docIcon(fileName), color: t.ink, size: 22),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              middleEllipsis(fileName, 26),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 15,
-                                height: 22 / 15,
-                                fontWeight: FontWeight.w600,
-                                color: t.ink,
-                              ),
-                            ),
-                            Text(
-                              [type, if (size.isNotEmpty) size].join(' · '),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 13,
-                                height: 18 / 13,
-                                color: t.inkSoft,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
+          return Semantics(
+            button: true,
+            label: 'Open document $fileName',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(WarmPopTokens.radiusSm),
+              onTap: () => _open(media),
+              child: Row(
+                children: [
+                  _DocTile(
+                    child: widget.localId != null
+                        ? MediaUploadControl(
+                            localId: widget.localId!,
+                            status: widget.status,
+                            kind: 'Document',
+                            size: ChatBubbleGeometry.leadingSize,
+                          )
+                        : _isDownloading
+                        ? BusySpinner(
+                            size: 20,
+                            strokeWidth: 2,
+                            color: t.ink,
+                          )
+                        : Icon(_docIcon(fileName), color: t.ink, size: 22),
                   ),
-                ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          middleEllipsis(fileName, 26),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: AppType.subheadline,
+                            height: 22 / AppType.subheadline,
+                            fontWeight: FontWeight.w600,
+                            color: t.ink,
+                          ),
+                        ),
+                        Text(
+                          [type, if (size.isNotEmpty) size].join(' · '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: AppType.footnote,
+                            height: 18 / AppType.footnote,
+                            color: _soft,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-              if (expiryLabel != null) ExpiryBadge(label: expiryLabel),
-            ],
+            ),
           );
         },
       ),
@@ -203,18 +195,18 @@ class _DocumentMessageBubbleState extends ConsumerState<DocumentMessageBubble> {
     ],
   );
 
-  Widget _expired() => ExpiredPlaceholder(
-    glyph: Icons.timer_off_outlined,
-    decorate: false,
-    inline: true,
-  );
+  Widget _expired() =>
+      MediaEndedNote.gone(kMediaRowDocumentLabel, inline: true, ink: _soft);
 
   Widget _retryTile() => MediaRetry(
     media: MediaRef(widget.conversationId, widget.serverId),
     what: kMediaRowDocumentLabel,
-    icon: Icons.insert_drive_file_outlined,
-    ink: context.t.inkSoft,
+    icon: AppIcons.document,
+    inline: true,
+    ink: _soft,
   );
+
+  Color get _soft => ChatBubbleFrame.softInk(context, isMine: widget.isMine);
 }
 
 /// E4: the 40 dp icon tile, ink at 8 %, radius 10.

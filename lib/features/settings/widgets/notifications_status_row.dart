@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../core/widgets/settings_tile.dart';
@@ -58,15 +59,15 @@ class _NotificationsStatusRowState
         hint: 'Opens system settings',
         child: SettingsTile(
           icon: enabled == false
-              ? Icons.notifications_off_outlined
-              : Icons.notifications_none,
+              ? AppIcons.mute
+              : AppIcons.bell,
           title: 'Notifications',
           subtitle: switch (enabled) {
             true => 'On',
             false => 'Off. Turn them on in system settings.',
             null => null,
           },
-          trailing: Icon(Icons.open_in_new, size: 20, color: t.inkSoft),
+          trailing: Icon(AppIcons.openOutside, size: 18, color: t.inkFaint),
           onTap: _openSystemSettings,
         ),
       ),

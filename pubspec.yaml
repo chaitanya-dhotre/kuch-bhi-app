@@ -1,7 +1,7 @@
 name: kuch_bhi
 description: A private encrypted messaging app for friends.
 publish_to: 'none'
-version: 1.0.0+7
+version: 1.0.0+8
 
 environment:
   sdk: '>=3.11.0 <4.0.0'
@@ -114,30 +114,22 @@ flutter:
   assets:
     - assets/icons/
     - assets/mascot/
+    - assets/mascot/body/
+    - assets/mascot/chat/none/
+    - assets/mascot/chat/night/
+    - assets/mascot/chat/diwali/
+    - assets/mascot/chat/holi/
+    - assets/mascot/chat/newYear/
     - assets/stickers/
-    - assets/fonts/NotoEmojiNew/OFL.txt
+    # Emoji per version, loaded only where the phone lacks them
+    # (core/utils/emoji_fonts.dart). Under `fonts:` they would always apply.
+    - assets/fonts/NotoEmoji/
+    - assets/fonts/KuchBhiIcons/LICENSE.txt
   fonts:
-    # Emoji from Unicode 13.1 on, cut from Noto Color Emoji; a fallback behind
-    # the phone's own font so older phones show new emoji instead of boxes.
-    - family: NotoEmojiNew
-      fonts:
-        - asset: assets/fonts/NotoEmojiNew/NotoEmojiNew.ttf
     - family: PlusJakartaSans
       fonts:
         - asset: assets/fonts/PlusJakartaSans/PlusJakartaSans-VF.ttf
-    - family: Inter
+    # Every icon in the app; made by tool/icon_font/build.py.
+    - family: KuchBhiIcons
       fonts:
-        - asset: assets/fonts/Inter-Regular.ttf
-          weight: 400
-        - asset: assets/fonts/Inter-Medium.ttf
-          weight: 500
-        - asset: assets/fonts/Inter-SemiBold.ttf
-          weight: 600
-        - asset: assets/fonts/Inter-Bold.ttf
-          weight: 700
-
-
-
-
-
-
+        - asset: assets/fonts/KuchBhiIcons/KuchBhiIcons.ttf

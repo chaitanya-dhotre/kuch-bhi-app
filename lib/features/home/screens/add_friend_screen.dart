@@ -4,6 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
@@ -11,6 +13,8 @@ import '../../../core/widgets/app_field.dart';
 import '../../../core/widgets/app_sheet.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../core/widgets/busy_spinner.dart';
+import '../../../core/widgets/floating.dart';
+import '../../../core/widgets/search_field.dart';
 import '../../../domain/repositories/friend_repository.dart';
 import '../../../features/chat/message_offline_policy.dart';
 import '../../../features/chat/providers/chat_provider.dart';
@@ -68,13 +72,10 @@ class _AddFriendSheetState extends ConsumerState<AddFriendSheet>
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // D7: the shared `tabBarTheme` (A6) styles it.
-          TabBar(
+          PillTabs(
             controller: _tabController,
-            tabs: const [
-              Tab(height: 48, text: 'Friend code'),
-              Tab(height: 48, text: 'Scan QR'),
-            ],
+            margin: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+            tabs: const ['Friend code', 'Scan QR'],
           ),
           Flexible(
             child: TabBarView(
@@ -128,7 +129,7 @@ class _CodeSearchTab extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final t = context.t;
     final online = ref.watch(isOnlineProvider).value ?? true;
-    final caption = TextStyle(fontSize: 13, height: 18 / 13, color: t.inkSoft);
+    final caption = TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft);
     final canSearch = online && !state.isSearching;
     void search() =>
         ref.read(addFriendProvider.notifier).searchByCode(controller.text);
@@ -171,14 +172,20 @@ class _CodeSearchTab extends ConsumerWidget {
                       FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9]')),
                       UpperCaseTextFormatter(),
                     ],
-                    style: TextStyle(fontSize: 15, color: t.ink),
+                    style: searchTextStyle(t.ink),
+                    // Home's search field, and its round button beside it.
                     decoration: appFieldDecoration(
                       context,
                       label: 'Friend code',
                       hint: 'e.g. CHAI42',
                       helper:
                           "Six letters or numbers, from your friend's profile.",
+                      radius: kSearchHeight / 2,
                     ).copyWith(
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: searchFieldPad(context),
+                      ),
                       counterText: '',
                       helperMaxLines: 3,
                       error: state.searchError == null
@@ -192,7 +199,7 @@ class _CodeSearchTab extends ConsumerWidget {
                     },
                   ),
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: 8),
                 _SearchButton(
                   online: online,
                   searching: state.isSearching,
@@ -224,8 +231,8 @@ class _CodeSearchTab extends ConsumerWidget {
                           Text(
                             found.displayName,
                             style: TextStyle(
-                              fontSize: 16,
-                              height: 22 / 16,
+                              fontSize: AppType.body,
+                              height: 22 / AppType.body,
                               fontWeight: FontWeight.w600,
                               color: t.ink,
                             ),
@@ -263,7 +270,7 @@ class _CodeSearchTab extends ConsumerWidget {
   }
 }
 
-/// The accent search button (48×56). Searching = the R3a ring on surface2
+/// The accent search button, round and as tall as the field. Searching = the R3a ring on surface2
 /// (an accent ring would vanish on the accent fill). Offline = one 38% dim.
 class _SearchButton extends StatelessWidget {
   const _SearchButton({
@@ -290,22 +297,17 @@ class _SearchButton extends StatelessWidget {
         opacity: online ? 1 : .38,
         child: Material(
           color: searching ? t.surface2 : t.accent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
-          ),
+          shape: const CircleBorder(),
           child: InkWell(
             key: const Key('add-friend-search'),
-            customBorder: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
-            ),
+            customBorder: const CircleBorder(),
             onTap: onPressed,
-            child: SizedBox(
-              width: 48,
-              height: 56,
+            child: SizedBox.square(
+              dimension: kSearchHeight,
               child: Center(
                 child: searching
                     ? const BusySpinner()
-                    : Icon(Icons.search, color: t.onAccent),
+                    : Icon(AppIcons.search, color: t.onAccent),
               ),
             ),
           ),
@@ -325,14 +327,14 @@ class _SentCard extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Icon(Icons.check_circle_outline, color: t.success, size: 36),
+        Icon(AppIcons.checkCircle, color: t.success, size: 36),
         const SizedBox(height: 12),
         Text(
           'Request sent to $name.',
           textAlign: TextAlign.center,
           style: TextStyle(
-            fontSize: 16,
-            height: 22 / 16,
+            fontSize: AppType.body,
+            height: 22 / AppType.body,
             fontWeight: FontWeight.w600,
             color: t.ink,
           ),
@@ -341,7 +343,7 @@ class _SentCard extends StatelessWidget {
         Text(
           "They'll show up in your chats once they accept.",
           textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 13, height: 18 / 13, color: t.inkSoft),
+          style: TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft),
         ),
         const SizedBox(height: 16),
         AppButton(
@@ -418,7 +420,7 @@ class _QrScanTabState extends State<_QrScanTab> {
                       color: t.surface2,
                       child: Center(
                         child: Icon(
-                          Icons.qr_code_scanner,
+                          AppIcons.scan,
                           size: 80,
                           color: t.inkSoft,
                         ),
@@ -462,7 +464,7 @@ class _QrScanTabState extends State<_QrScanTab> {
                       child: _pickingFromGallery
                           ? const BusySpinner()
                           : Icon(
-                              Icons.photo_library_outlined,
+                              AppIcons.photos,
                               color: t.ink,
                             ),
                     ),
@@ -492,14 +494,14 @@ class _CameraUnavailable extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.no_photography_outlined, size: 36, color: t.inkSoft),
+              Icon(AppIcons.cameraOff, size: 36, color: t.inkSoft),
               const SizedBox(height: 12),
               Text(
                 'Camera unavailable',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  fontSize: 16,
-                  height: 22 / 16,
+                  fontSize: AppType.body,
+                  height: 22 / AppType.body,
                   fontWeight: FontWeight.w600,
                   color: t.ink,
                 ),
@@ -510,8 +512,8 @@ class _CameraUnavailable extends StatelessWidget {
                 'the code.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  fontSize: 13,
-                  height: 18 / 13,
+                  fontSize: AppType.footnote,
+                  height: 18 / AppType.footnote,
                   color: t.inkSoft,
                 ),
               ),

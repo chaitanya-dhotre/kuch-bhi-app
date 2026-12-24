@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
@@ -45,7 +46,7 @@ class _GoogleOnboardingScreenState
   late final TextEditingController _usernameController;
   late final TextEditingController _displayNameController;
   bool _busy = false;
-  bool _submitted = false;
+  final _usernameField = GlobalKey<AuthTextFieldState>();
   String? _usernameServerError;
   File? _pickedImage;
 
@@ -91,8 +92,7 @@ class _GoogleOnboardingScreenState
 
   Future<void> _submit() async {
     if (_busy) return;
-    setState(() => _submitted = true);
-    if (!_formKey.currentState!.validate()) return;
+    if (!checkSignUpForm(_formKey)) return;
     FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
@@ -120,6 +120,7 @@ class _GoogleOnboardingScreenState
     if (s is! AuthError) return;
     if (s.field == 'username') {
       setState(() => _usernameServerError = s.message);
+      _usernameField.currentState?.goTo();
     } else {
       showToast(context, s.message, error: true);
       if (s.code == '409') context.go(AppRoutes.login);
@@ -143,9 +144,6 @@ class _GoogleOnboardingScreenState
             padding: const EdgeInsets.symmetric(horizontal: kAuthGutter),
             child: Form(
               key: _formKey,
-              autovalidateMode: _submitted
-                  ? AutovalidateMode.always
-                  : AutovalidateMode.disabled,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -166,7 +164,7 @@ class _GoogleOnboardingScreenState
                     label: 'Email',
                     readOnly: true,
                     suffixIcon:
-                        Icon(Icons.lock_outline, size: 20, color: t.inkSoft),
+                        Icon(AppIcons.lock, size: 20, color: t.inkSoft),
                   ),
                   const SizedBox(height: 16),
                   AuthTextField(
@@ -177,9 +175,12 @@ class _GoogleOnboardingScreenState
                     textCapitalization: TextCapitalization.words,
                     onChanged: (_) => setState(() {}), // initials follow
                     validator: validateDisplayName,
+                    live: true,
+                    roomFor: kNameRoom,
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
                   AuthTextField(
+                    key: _usernameField,
                     controller: _usernameController,
                     label: 'Username',
                     prefixText: '@',
@@ -193,8 +194,10 @@ class _GoogleOnboardingScreenState
                       }
                     },
                     validator: validateUsername,
+                    live: true,
+                    roomFor: kUsernameRoom,
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 8),
                   const SignUpConsentLine(), // D-11
                   const SizedBox(height: 16),
                   OfflineDim(

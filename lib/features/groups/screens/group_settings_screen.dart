@@ -7,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
@@ -16,11 +18,12 @@ import '../../../core/widgets/app_field.dart';
 import '../../../core/widgets/app_sheet.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../core/widgets/busy_spinner.dart';
+import '../../../core/widgets/check_disc.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/search_field.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/settings_tile.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../core/widgets/photo_picker_badge.dart';
 import '../../../core/widgets/skeleton.dart';
 import '../../../core/widgets/status_banner.dart';
@@ -30,13 +33,10 @@ import '../../../domain/entities/group_invite.dart';
 import '../../../domain/entities/user.dart';
 import '../../../features/chat/message_offline_policy.dart';
 import '../../../features/chat/providers/chat_provider.dart';
-import '../../../features/chat/widgets/disappearing_dialog.dart';
+import '../../../features/chat/widgets/chat_info_cards.dart';
 import '../../../features/chat/widgets/message_context_menu.dart';
-import '../../../features/chat/widgets/mute_sheet.dart';
 import '../../../features/home/providers/friends_provider.dart';
-import '../../../features/media/screens/media_docs_screen.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
-import '../../mascot/capy.dart';
 import '../providers/group_admin_provider.dart';
 import '../../../services/app_config_service.dart' show p5RaisedProvider;
 import '../../../services/signal_providers.dart' show groupChainViewProvider, suspendedMembersProvider;
@@ -175,7 +175,7 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 15,
+                      fontSize: AppType.body,
                       fontWeight: FontWeight.w600,
                       color: context.t.ink,
                     ),
@@ -185,7 +185,7 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                     handle.isEmpty
                         ? (isAdminTarget ? 'Admin' : 'Member')
                         : '$handle · ${isAdminTarget ? 'Admin' : 'Member'}',
-                    style: TextStyle(fontSize: 13, color: context.t.inkSoft),
+                    style: TextStyle(fontSize: AppType.subheadline, color: context.t.inkSoft),
                   ),
                 ],
               ),
@@ -196,19 +196,19 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
       actions: [
         if (!isAdminTarget)
           ConversationMenuAction(
-            label: 'Make Admin',
-            icon: Icons.add_moderator_outlined,
+            label: 'Make admin',
+            icon: AppIcons.makeAdmin,
             callback: () => unawaited(_promote(target)),
           )
         else if (adminCount > 1)
           ConversationMenuAction(
-            label: 'Remove Admin',
-            icon: Icons.remove_moderator_outlined,
+            label: 'Remove admin',
+            icon: AppIcons.removeAdmin,
             callback: () => unawaited(_demote(target)),
           ),
         ConversationMenuAction(
-          label: 'Remove from Group',
-          icon: Icons.person_remove_outlined,
+          label: 'Remove from group',
+          icon: AppIcons.removePerson,
           destructive: true,
           callback: () => unawaited(_confirmRemove(target)),
         ),
@@ -236,10 +236,10 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
     final name = _safeName(target.displayName);
     final confirmed = await showConfirmDialog(
       context: context,
-      title: 'Remove from Group',
+      title: 'Remove from group',
       body: 'Remove $name from the group?',
       confirmLabel: 'Remove',
-      confirmIcon: Icons.person_remove_outlined,
+      confirmIcon: AppIcons.removePerson,
       destructive: true,
     );
     if (confirmed != true || !mounted) return;
@@ -273,13 +273,13 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
 
     final confirmed = await showConfirmDialog(
       context: context,
-      title: 'Leave Group?',
+      title: 'Leave group?',
       body: nextAdminName == null
           ? 'You will lose access to this group and its messages.'
           : 'You will lose access to this group and its messages.\n'
               '$nextAdminName will become the admin.',
       confirmLabel: 'Leave',
-      confirmIcon: Icons.logout,
+      confirmIcon: AppIcons.signOut,
       destructive: true,
     );
     if (confirmed != true || !mounted) return;
@@ -356,16 +356,12 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
 
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: pageAppBar(context, 'Group Info'),
-      body: Column(
-        children: [
-          _OfflineStrip(visible: !online),
-          Expanded(
-            child: convLoading || membersLoading
-                ? const _GroupInfoSkeleton()
-                : _buildBody(online: online, busy: busy),
-          ),
-        ],
+      body: FloatingPage(
+        title: 'Group info',
+        titleShown: false,
+        child: convLoading || membersLoading
+            ? const _GroupInfoSkeleton()
+            : _buildBody(online: online, busy: busy),
       ),
     );
   }
@@ -405,19 +401,7 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
     final groupName = rawName.isEmpty ? 'Group' : rawName;
 
     final children = <Widget>[
-      if (isLeft)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-          child: StatusBanner(message: "You're no longer in this group."),
-        ),
-      if (membersError)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-          child: StatusBanner(
-            message: "Couldn't load members.",
-            onRetry: () => ref.invalidate(groupMembersProvider(_cid)),
-          ),
-        ),
+      const TopRoom(),
       _header(
         conv: conv,
         name: groupName,
@@ -428,6 +412,24 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
         count: active.length,
         showCount: !membersError,
       ),
+      // Under the picture, which sits between the buttons.
+      OfflineNote(
+        visible: !online,
+        padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
+      ),
+      if (isLeft)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
+          child: StatusBanner(message: "You're no longer in this group."),
+        ),
+      if (membersError)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 16, 12, 0),
+          child: StatusBanner(
+            message: "Couldn't load members.",
+            onRetry: () => ref.invalidate(groupMembersProvider(_cid)),
+          ),
+        ),
     ];
 
     // Signal P5 (§9): the fork notice and the chain-check warnings.
@@ -450,6 +452,11 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
         ));
       }
     }
+
+    children.add(Padding(
+      padding: const EdgeInsets.fromLTRB(12, 24, 12, 0),
+      child: ChatInfoCards(conversation: conv, isLeft: isLeft, online: online),
+    ));
 
     if (!membersError) {
       if (_rotatedFor case final name?) children.add(_keyRotatedCard(name));
@@ -485,8 +492,8 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
             child: Text(
               kOfflineActionHint,
               style: TextStyle(
-                fontSize: 13,
-                height: 18 / 13,
+                fontSize: AppType.footnote,
+                height: 18 / AppType.footnote,
                 color: t.inkSoft,
               ),
             ),
@@ -563,8 +570,8 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
     );
 
     final nameStyle = TextStyle(
-      fontSize: 20,
-      height: 1.3,
+      fontSize: AppType.title3,
+      height: 26 / AppType.title3,
       fontWeight: FontWeight.w700,
       color: t.ink,
     );
@@ -577,6 +584,7 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
             excludeSemantics: true,
             onTap: online ? () => unawaited(_rename(name)) : null,
             child: InkWell(
+              borderRadius: BorderRadius.circular(WarmPopTokens.radiusSm),
               onTap: online ? () => unawaited(_rename(name)) : null,
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
@@ -595,7 +603,7 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      Icon(Icons.edit_outlined, size: 18, color: t.inkSoft),
+                      Icon(AppIcons.edit, size: 18, color: t.inkSoft),
                     ],
                   ),
                 ),
@@ -616,7 +624,7 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
           );
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 24, 16, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 16),
       child: Opacity(
         opacity: online || !canEdit ? 1 : .38,
         child: Column(
@@ -629,8 +637,8 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
               Text(
                 count == 1 ? '1 member' : '$count members',
                 style: TextStyle(
-                  fontSize: 13,
-                  height: 1.38,
+                  fontSize: AppType.footnote,
+                  height: 18 / AppType.footnote,
                   color: t.inkSoft,
                 ),
               ),
@@ -643,7 +651,6 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
 
   // ── Members (D1–D3, E1–E2) ───────────────────────────────────────────
 
-  /// K3 (mascot spec §G3): the capybara swaps its key once, then holds it.
   Widget _keyRotatedCard(String name) {
     final t = context.t;
     return Padding(
@@ -656,19 +663,12 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
         ),
         child: Row(
           children: [
-            Capy(
-              // A new name replays the swap.
-              key: ValueKey(name),
-              view: CapyView.front,
-              size: 56,
-              pose: CapyPose.guard,
-              playOnShow: CapyOneShot.swapKey,
-            ),
+            Icon(AppIcons.key, size: 24, color: t.inkSoft),
             const SizedBox(width: 12),
             Expanded(
               child: Text(
                 groupKeyRotatedCopy(name),
-                style: TextStyle(fontSize: 15, height: 22 / 15, color: t.ink),
+                style: TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: t.ink),
               ),
             ),
           ],
@@ -697,13 +697,23 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(0, 24, 0, 0),
+              padding: EdgeInsets.fromLTRB(0, canAdd ? 14 : 24, 0, 0),
               child: Row(
                 children: [
                   Expanded(
-                    child: SectionHeader('Members', count: active.length),
+                    child: SectionHeader(
+                      'Members',
+                      count: active.length,
+                      start: 28,
+                    ),
                   ),
-                  if (canAdd) _addChip(onTap: live ? _openAddSheetRow : null),
+                  // The heading has 24 above it and 8 below: 16 more above
+                  // the pill puts both on one line.
+                  if (canAdd)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 16),
+                      child: _addChip(onTap: live ? _openAddSheetRow : null),
+                    ),
                   const SizedBox(width: 16),
                 ],
               ),
@@ -713,7 +723,7 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
                 child: Text(
                   'No members yet',
-                  style: TextStyle(fontSize: 13, color: t.inkSoft),
+                  style: TextStyle(fontSize: AppType.footnote, color: t.inkSoft),
                 ),
               )
             else
@@ -751,30 +761,44 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
     return Semantics(
       button: true,
       label: 'Add member',
-      child: InkWell(
+      onTap: onTap,
+      excludeSemantics: true,
+      // C18: the ripple is the pill; the 48 dp area around it only taps.
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        // Min width, not fixed: "＋ Add" is wider than 40 dp in some fonts and wrapped.
+        // Min width, not fixed: "Add" is wider than 40 dp in some fonts and wrapped.
         child: ConstrainedBox(
           constraints: const BoxConstraints(minWidth: 64, minHeight: 48),
           child: Center(
             widthFactor: 1,
             heightFactor: 1,
-            child: Container(
-              height: 36,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              // D4: a small tonal button (A3), 36 dp in a 48 dp tap area.
-              decoration: ShapeDecoration(
-                color: t.bubbleMine,
-                shape: const StadiumBorder(),
-              ),
-              child: Center(
-                child: Text(
-                  '＋ Add',
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 18 / 13,
-                    fontWeight: FontWeight.w600,
-                    color: t.ink,
+            // D4: a small tonal button (A3), 36 dp in a 48 dp tap area.
+            child: Material(
+              color: t.bubbleMine,
+              shape: const StadiumBorder(),
+              child: InkWell(
+                customBorder: const StadiumBorder(),
+                onTap: onTap,
+                child: Container(
+                  height: 36,
+                  // Optically even: less room on the icon's side.
+                  padding: const EdgeInsets.fromLTRB(10, 0, 14, 0),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(AppIcons.add, size: 14, color: t.ink),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Add',
+                        style: TextStyle(
+                          fontSize: AppType.footnote,
+                          height: 18 / AppType.footnote,
+                          fontWeight: FontWeight.w600,
+                          color: t.ink,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -815,7 +839,7 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
     final meta = isSelf
         ? 'You'
         : suspended
-        ? '$kSuspendedLabel · $kReaddAfterCheck'
+        ? kSuspendedLabel
         : '@${member.username.trim()}';
 
     return Row(
@@ -858,8 +882,8 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 16,
-                                      height: 1.375,
+                                      fontSize: AppType.body,
+                                      height: 22 / AppType.body,
                                       fontWeight: FontWeight.w600,
                                       color: t.ink,
                                     ),
@@ -879,8 +903,8 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                                     child: Text(
                                       'Admin',
                                       style: TextStyle(
-                                        fontSize: 11,
-                                        height: 14 / 11,
+                                        fontSize: AppType.caption2,
+                                        height: 14 / AppType.caption2,
                                         fontWeight: FontWeight.w600,
                                         color: t.inkSoft,
                                       ),
@@ -892,11 +916,13 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                             const SizedBox(height: 4),
                             Text(
                               meta,
-                              maxLines: 1,
+                              // The on-hold line says what to do: at large
+                              // text it wraps, never cut.
+                              maxLines: suspended ? 2 : 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 13,
-                                height: 1.38,
+                                fontSize: AppType.subheadline,
+                                height: 20 / AppType.subheadline,
                                 color: t.inkSoft,
                               ),
                             ),
@@ -940,7 +966,11 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
         padding: const EdgeInsets.fromLTRB(0, 24, 0, 0),
         child: Row(
           children: [
-            Expanded(child: SectionHeader('Invites', count: rows.length)),
+            Expanded(child: SectionHeader(
+                'Invites',
+                count: rows.length,
+                start: 28,
+              )),
             const SizedBox(width: 16),
           ],
         ),
@@ -991,8 +1021,8 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 16,
-                      height: 1.375,
+                      fontSize: AppType.body,
+                      height: 22 / AppType.body,
                       fontWeight: FontWeight.w600,
                       color: t.ink,
                     ),
@@ -1005,8 +1035,8 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
                         ? kInviteExpiredLabel
                         : 'Declined',
                     style: TextStyle(
-                      fontSize: 13,
-                      height: 1.38,
+                      fontSize: AppType.footnote,
+                      height: 18 / AppType.footnote,
                       color: t.inkSoft,
                     ),
                   ),
@@ -1052,111 +1082,38 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
     final t = context.t;
     final switchBusy = busy.contains('switch');
     final switchValue = _switchValue ?? conv.onlyAdminsCanMessage;
-    final rows = <Widget>[];
+    final children = <Widget>[];
 
     if (isAdmin) {
-      rows.add(
-        Opacity(
-          opacity: online ? 1 : .38,
-          child: IgnorePointer(
-            ignoring: !online || switchBusy,
-            child: SettingsTile(
-              icon: Icons.lock_outline,
-              title: 'Only Admins Can Message',
-              subtitle: 'Members cannot send messages',
-              trailing: switchBusy
-                  ? const BusySpinner()
-                  : IgnorePointer(
-                      child: Switch(
-                        value: switchValue,
-                        onChanged: (v) => unawaited(_toggleSwitch(v)),
-                        activeTrackColor: t.accent,
-                        inactiveTrackColor: t.surface2,
+      children.add(const SectionHeader('Group settings', start: 28));
+      children.add(
+        _groupedList([
+          Opacity(
+            opacity: online ? 1 : .38,
+            child: IgnorePointer(
+              ignoring: !online || switchBusy,
+              child: SettingsTile(
+                icon: AppIcons.lock,
+                title: 'Only admins can message',
+                subtitle: 'Members cannot send messages',
+                trailing: switchBusy
+                    ? const BusySpinner()
+                    : IgnorePointer(
+                        child: Switch(
+                          value: switchValue,
+                          onChanged: (v) => unawaited(_toggleSwitch(v)),
+                          activeTrackColor: t.accent,
+                          inactiveTrackColor: t.surface2,
+                        ),
                       ),
-                    ),
-              onTap: switchBusy || !online
-                  ? null
-                  : () => unawaited(_toggleSwitch(!switchValue)),
+                onTap: switchBusy || !online
+                    ? null
+                    : () => unawaited(_toggleSwitch(!switchValue)),
+              ),
             ),
           ),
-        ),
+        ]),
       );
-    }
-
-    if (!isLeft) {
-      // Mute spec S4: local, so never greyed offline (unlike Disappearing).
-      final muteUntil = ref.watch(muteUntilProvider(_cid)).valueOrNull;
-      rows.add(
-        SettingsTile(
-          icon: muteUntil != null && muteUntil.isAfter(DateTime.now())
-              ? Icons.notifications_off
-              : Icons.notifications_off_outlined,
-          title: 'Mute notifications',
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                muteLabel(muteUntil, DateTime.now()),
-                style: TextStyle(fontSize: 13, color: t.inkSoft),
-              ),
-              Icon(Icons.chevron_right, size: 18, color: t.inkFaint),
-            ],
-          ),
-          onTap: () => onMuteTap(context, ref, _cid, muteUntil),
-        ),
-      );
-      final duration = ref
-              .watch(disappearingDurationProvider(_cid))
-              .valueOrNull ??
-          0;
-      rows.add(
-        Opacity(
-          opacity: online ? 1 : .38,
-          child: IgnorePointer(
-            ignoring: !online,
-            child: SettingsTile(
-              icon: Icons.timer_outlined,
-              title: 'Disappearing Messages',
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    disappearingDurationLabel(duration),
-                    style: TextStyle(fontSize: 13, color: t.inkSoft),
-                  ),
-                  Icon(Icons.chevron_right, size: 18, color: t.inkFaint),
-                ],
-              ),
-              onTap: online
-                  ? () => unawaited(
-                      showDisappearingDialog(context, ref, _cid),
-                    )
-                  : null,
-            ),
-          ),
-        ),
-      );
-    }
-
-    final children = <Widget>[];
-    // Media & Docs is local — visible to admin, member AND left (G1).
-    rows.add(
-      SettingsTile(
-        icon: Icons.photo_library_outlined,
-        title: 'Media & Docs',
-        trailing: Icon(Icons.chevron_right, size: 18, color: t.inkFaint),
-        onTap: () => Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => MediaDocsScreen(conversationId: _cid),
-          ),
-        ),
-      ),
-    );
-
-    if (rows.isNotEmpty) {
-      children.add(SectionHeader('Settings'));
-      children.add(_groupedList(rows));
     }
 
     if (!isLeft) {
@@ -1169,8 +1126,8 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
             child: _groupedList([
               SettingsTile(
                 destructive: true,
-                icon: Icons.logout,
-                title: 'Leave Group',
+                icon: AppIcons.signOut,
+                title: 'Leave group',
                 trailing: _leaving ? const BusySpinner() : null,
                 onTap: !online || _leaving
                     ? null
@@ -1200,14 +1157,16 @@ class _GroupSettingsScreenState extends ConsumerState<GroupSettingsScreen> {
 
   Widget _groupCard(Widget child) {
     final t = context.t;
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 12),
-      decoration: BoxDecoration(
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      // C18: a Material that clips, so a row's ripple shows on the card and
+      // stops at its corners (R10b does the same).
+      child: Material(
         color: t.surface,
+        clipBehavior: Clip.antiAlias,
         borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
-        border: Border.all(color: t.line, width: 1),
+        child: child,
       ),
-      child: child,
     );
   }
 }
@@ -1415,6 +1374,7 @@ class _AddMembersSheetState extends ConsumerState<_AddMembersSheet> {
       child: IgnorePointer(
         ignoring: _sending,
         child: InkWell(
+          borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
           onTap: () => setState(() {
             if (selected) {
               _selected.remove(user.id);
@@ -1433,21 +1393,7 @@ class _AddMembersSheetState extends ConsumerState<_AddMembersSheet> {
                     checked: selected,
                     label: name,
                     excludeSemantics: true,
-                    child: Container(
-                      width: 24,
-                      height: 24,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: selected ? t.accent : null,
-                        border: Border.all(
-                          color: selected ? t.accent : t.line,
-                          width: 1.5,
-                        ),
-                      ),
-                      child: selected
-                          ? Icon(Icons.check, size: 16, color: t.onAccent)
-                          : null,
-                    ),
+                    child: CheckDisc(selected: selected),
                   ),
                   const SizedBox(width: 12),
                   AppAvatar(
@@ -1465,7 +1411,7 @@ class _AddMembersSheetState extends ConsumerState<_AddMembersSheet> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 15,
+                            fontSize: AppType.body,
                             fontWeight: FontWeight.w600,
                             color: t.ink,
                           ),
@@ -1476,8 +1422,8 @@ class _AddMembersSheetState extends ConsumerState<_AddMembersSheet> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 13,
-                            height: 1.38,
+                            fontSize: AppType.subheadline,
+                            height: 20 / AppType.subheadline,
                             color: t.inkSoft,
                           ),
                         ),
@@ -1496,47 +1442,6 @@ class _AddMembersSheetState extends ConsumerState<_AddMembersSheet> {
 
 // ── Offline strip (I1) ─────────────────────────────────────────────────
 
-class _OfflineStrip extends StatelessWidget {
-  const _OfflineStrip({required this.visible});
-
-  final bool visible;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.t;
-    return AnimatedSwitcher(
-      duration: motionOf(context, WarmPopTokens.motionBase),
-      child: visible
-          ? Semantics(
-              key: const ValueKey('group-info-offline-strip'),
-              container: true,
-              label: kOfflineActionsCopy,
-              child: Container(
-                width: double.infinity,
-                color: t.accentSoft,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.cloud_off_outlined, size: 18, color: t.inkSoft),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        kOfflineActionsCopy,
-                        style: TextStyle(fontSize: 13, color: t.ink),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : const SizedBox.shrink(key: ValueKey('group-info-online-space')),
-    );
-  }
-}
-
 // ── Loading skeleton (B1) ──────────────────────────────────────────────
 
 class _GroupInfoSkeleton extends StatelessWidget {
@@ -1552,9 +1457,10 @@ class _GroupInfoSkeleton extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 24, 16, 0),
+            padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Column(
               children: [
+                const TopRoom(),
                 const Skeleton(
                   width: 96,
                   height: 96,
@@ -1577,7 +1483,7 @@ class _GroupInfoSkeleton extends StatelessWidget {
           ),
           const Padding(
             padding: EdgeInsets.fromLTRB(0, 24, 0, 0),
-            child: SectionHeader('Members'),
+            child: SectionHeader('Members', start: 28),
           ),
           Container(
             margin: const EdgeInsets.symmetric(horizontal: 12),
@@ -1669,13 +1575,13 @@ class _RenameDialogState extends State<_RenameDialog> {
     final value = _controller.text.trim();
     final canSave = value.isNotEmpty && value != widget.currentName.trim();
     return AlertDialog(
-      title: const Text('Edit Group Name'),
+      title: const Text('Edit group name'),
       content: TextField(
         controller: _controller,
         autofocus: true,
         maxLength: 50,
         onChanged: (_) => setState(() {}),
-        style: TextStyle(fontSize: 15, color: t.ink),
+        style: TextStyle(fontSize: AppType.body, color: t.ink),
         decoration: appFieldDecoration(
           context,
           label: 'Group name',

@@ -1,16 +1,21 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/format_utils.dart';
 import '../../../core/utils/media_utils.dart';
 import '../../../features/chat/providers/chat_provider.dart';
+import '../../../features/media/providers/media_downloads_provider.dart';
 import '../../../features/media/providers/media_viewer_providers.dart';
 import '../../../features/media/screens/media_viewer_screen.dart';
 import '../chat_viewer_items.dart';
 import 'expiry_badge.dart';
+import 'media_download.dart';
+import 'media_hero.dart';
 import 'media_retry.dart';
 import 'media_upload_disc.dart';
+import 'why_sheet.dart';
 
 class VideoMessageBubble extends ConsumerStatefulWidget {
   const VideoMessageBubble({
@@ -26,12 +31,16 @@ class VideoMessageBubble extends ConsumerStatefulWidget {
     this.localId,
     this.onTileTap,
     this.tileLabel,
+    this.onDownload,
   });
 
-  /// Set = an album tile (12.5 D3): no bubble shell or own expiry badge,
-  /// and a tap opens the album instead of the viewer.
+  /// Set = an album tile (12.5 D3): no bubble shell, and a tap opens the
+  /// album instead of the viewer.
   final VoidCallback? onTileTap;
   final String? tileLabel;
+
+  /// Set = the album around this tile has the one pill, and downloads.
+  final VoidCallback? onDownload;
 
   final String conversationId;
   final String serverId;
@@ -57,68 +66,91 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
       widget.serverId,
       thumb: true,
     );
-    // Purged on the server for sure: no download, no retry.
-    final gone = isPastRetention('video', widget.createdAt);
-    final thumbAsync = gone
-        ? const AsyncData(null)
-        : ref.watch(mediaFileProvider(thumbRef));
+    final thumbAsync = ref.watch(mediaFileProvider(thumbRef));
     Widget unavailable() => ColoredBox(
       color: context.t.surface2,
       child: MediaRetry(
         media: thumbRef,
         what: kMediaRowVideoLabel,
-        icon: Icons.videocam_off,
+        icon: AppIcons.videoGone,
+        explain: widget.onTileTap == null,
       ),
     );
 
+    // F: a flat box with the video glyph until the poster lands.
+    Widget skeleton() => Center(
+      child: Icon(AppIcons.video, size: 28, color: context.t.inkFaint),
+    );
+    Widget expired(DateTime? expiresAt) => MediaEndedNote.gone(
+      kMediaRowVideoLabel,
+      explain: widget.onTileTap == null,
+      sentAt: widget.createdAt,
+      expiresAt: expiresAt,
+    );
+    final fullRef = MediaRef(widget.conversationId, widget.serverId);
+
     Widget content = thumbAsync.when(
-      // F: a flat box with the video glyph until the poster lands.
-      loading: () => Center(
-        child: Icon(
-          Icons.videocam_outlined,
-          size: 28,
-          color: context.t.inkFaint,
-        ),
-      ),
+      loading: skeleton,
       error: (_, __) => unavailable(),
       data: (media) {
         final durationSec = media?.durationSeconds ?? 0;
-        final expiresAt = media?.expiresAt;
+        // Purged on the server for sure: nothing was asked for, no retry.
+        final gone = isPastRetention('video', widget.createdAt);
+        if (media == null && !gone) return unavailable();
+        final state = watchFullMedia(ref, fullRef);
 
         // ── Expired state ──────────────────────────────────────
-        if (gone || isExpired(expiresAt)) {
-          return const ExpiredPlaceholder(
-            glyph: Icons.timer_off_outlined,
-            decorate: false,
-          );
-        }
+        // C10: only a video that isn't on the phone can be expired. Its
+        // poster alone doesn't count, and an unknown row says nothing yet.
+        final ended = media == null
+            ? gone
+            : state.missing && (gone || isExpired(media.expiresAt));
+        if (state.file == null && ended) return expired(media?.expiresAt);
+        final w = media?.width ?? 0;
+        final h = media?.height ?? 0;
+        if (w > 0 && h > 0) _aspectRatio = w / h;
 
-        if (media == null) return unavailable();
+        // Not the poster: it would be sharp for a moment, then blurred.
+        if (state.asking) return skeleton();
 
-        if (media.width != null &&
-            media.height != null &&
-            media.width! > 0 &&
-            media.height! > 0) {
-          _aspectRatio = media.width! / media.height!;
-        }
-
-        final expiryLabel = compactExpiryLabel(expiresAt);
-        final local = ref.watch(
-          mediaFullLocalProvider(
-            MediaRef(widget.conversationId, widget.serverId),
-          ),
-        );
         // Only on a positive "not on disk": an unknown row keeps Play.
-        final notDownloaded = local.hasValue && local.value == null;
+        // An own video on its way out is here, whatever its row says.
+        final missing = state.missing && widget.localId == null;
+        if (missing) {
+          switch (state.ended) {
+            case MediaBlobStatus.expired || MediaBlobStatus.deadLink:
+              return expired(media?.expiresAt);
+            case MediaBlobStatus.cantDecrypt || MediaBlobStatus.failedCheck:
+              return MediaEndedNote.locked(
+                kMediaRowVideoLabel,
+                failedCheck: state.ended == MediaBlobStatus.failedCheck,
+                explain: widget.onTileTap == null,
+              );
+            case MediaBlobStatus.other || null:
+          }
+        }
+
+        final what = widget.tileLabel ?? kMediaRowVideoLabel;
+        void download() => widget.onDownload != null
+            ? widget.onDownload!()
+            : downloadMedia(context, ref, [fullRef]);
 
         return Semantics(
           button: true,
-          label:
-              widget.tileLabel ??
-              (notDownloaded ? 'Open video, not downloaded' : 'Open video'),
+          label: !missing
+              ? widget.tileLabel ?? 'Open video'
+              : state.running
+              ? what
+              : notDownloadedLabel(
+                  what,
+                  media?.fileSize,
+                  failed: state.failed,
+                ),
           child: GestureDetector(
-            // Opens at once on the poster; the viewer loads the full file.
-            onTap: widget.onTileTap ?? () => pushMediaViewer(
+            // Opens at once: the video is on the phone.
+            onTap: missing
+                ? (state.running ? null : download)
+                : widget.onTileTap ?? () => pushMediaViewer(
               context,
               chatViewerArgs(ref, MediaViewerArgs(
                 conversationId: widget.conversationId,
@@ -131,22 +163,23 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
                     : widget.senderName,
                 timestamp: widget.createdAt ?? DateTime.now(),
                 heroTag: mediaHeroTag(widget.serverId),
-                thumbPath: media.file.path,
+                thumbPath: media?.file.path,
               )),
             ),
             child: Stack(
               fit: StackFit.expand,
               children: [
-                Hero(
+                // No poster (only the video is left): the bubble's flat fill.
+                if (media != null) MediaHero(
                   tag: mediaHeroTag(widget.serverId),
-                  child: Image.file(
-                    media.file,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => Container(
+                  child: MediaReveal(
+                    preview: media.file,
+                    hidden: missing,
+                    broken: Container(
                       color: context.t.surface2,
                       child: Center(
                         child: Icon(
-                          Icons.broken_image,
+                          AppIcons.photoGone,
                           color: context.t.inkFaint,
                         ),
                       ),
@@ -162,21 +195,29 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
                     ),
                   )
                 else
-                  const MediaDisc(icon: Icons.play_arrow),
-                // Expiry badge — top right (an album shows one for all)
-                if (expiryLabel != null && widget.onTileTap == null)
-                  ExpiryBadge(label: expiryLabel),
-                // E2: duration, plus the size only on a known "not on disk".
+                  MediaPillSlot(
+                    child: !missing
+                        ? const MediaDisc(icon: AppIcons.play)
+                        : widget.onDownload != null || state.ended == null
+                        ? null
+                        : MediaDownloadPill(
+                            what: what,
+                            label: downloadSizeLabel(media?.fileSize),
+                            download: state.download,
+                            onStart: download,
+                            onCancel: () => ref
+                                .read(mediaDownloadsProvider.notifier)
+                                .cancel([fullRef]),
+                          ),
+                  ),
+                // E2: the length. The size is in the download pill.
                 Positioned(
                   left: 8,
                   bottom: 8,
                   // Its text joins the tile's label (album D7: "… 0:14").
                   child: MediaOverlayPill(
                     child: Text(
-                      videoPillLabel(
-                        durationSec,
-                        notDownloaded ? media.fileSize : null,
-                      ),
+                      formatMmSs(durationSec),
                       style: const TextStyle(
                         fontSize: ChatBubbleGeometry.timestampFontSize,
                         height: ChatBubbleGeometry.timestampLineHeight,
@@ -209,10 +250,3 @@ class _VideoMessageBubbleState extends ConsumerState<VideoMessageBubble> {
     );
   }
 }
-
-/// E2: "0:42" or "0:42 · 8.1 MB" (size only when the file is known to be
-/// missing and its size is known).
-String videoPillLabel(int seconds, int? bytes) => [
-  formatMmSs(seconds),
-  if (bytes != null && bytes > 0) formatFileSize(bytes, bytesUnitSpaced: true),
-].join(' · ');

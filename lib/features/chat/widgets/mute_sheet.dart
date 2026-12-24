@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../../../core/theme/app_icons.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../data/local/database/app_database.dart';
 import '../../../services/fcm_service.dart';
@@ -51,7 +52,7 @@ ConversationMenuAction muteMenuAction(
   final label = muteLabel(muteUntil, DateTime.now());
   return ConversationMenuAction(
     label: 'Mute notifications',
-    icon: muted ? Icons.notifications_off : Icons.notifications_off_outlined,
+    icon: muted ? AppIcons.muteOn : AppIcons.mute,
     trailing: label,
     semanticsLabel: muted
         ? 'Unmute notifications, muted ${label == 'Always' ? 'always' : label.toLowerCase()}'
@@ -77,21 +78,21 @@ void onMuteTap(
     actions: [
       ConversationMenuAction(
         label: 'For 8 hours',
-        icon: Icons.schedule,
+        icon: AppIcons.duration,
         semanticsLabel: 'Mute for 8 hours',
         callback: () => unawaited(setMute(context, ref, conversationId,
             DateTime.now().add(const Duration(hours: 8)))),
       ),
       ConversationMenuAction(
         label: 'For 1 week',
-        icon: Icons.date_range_outlined,
+        icon: AppIcons.calendar,
         semanticsLabel: 'Mute for 1 week',
         callback: () => unawaited(setMute(context, ref, conversationId,
             DateTime.now().add(const Duration(days: 7)))),
       ),
       ConversationMenuAction(
         label: 'Always',
-        icon: Icons.notifications_off_outlined,
+        icon: AppIcons.mute,
         semanticsLabel: 'Mute always',
         callback: () =>
             unawaited(setMute(context, ref, conversationId, kMuteAlways)),

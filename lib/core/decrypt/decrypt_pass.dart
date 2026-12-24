@@ -7,6 +7,7 @@ import 'package:drift/drift.dart'
     show BooleanExpressionOperators, Value, Variable;
 import 'package:flutter/foundation.dart';
 
+import '../constants/app_strings.dart' show kRemovedFromGroupCopy;
 import '../utils/chunk_ids.dart';
 import '../../data/local/database/app_database.dart';
 import '../../data/local/database/chain_store.dart';
@@ -248,6 +249,12 @@ class DecryptPass {
     //     it survives a cache wipe without new plaintext at rest.
     final rebuilt = <String>[];
     for (final row in rows) {
+      if (row.localId.startsWith(kRemovedLinePrefix) &&
+          bodyCache.get(row.localId) == null) {
+        bodyCache.put(row.localId, kRemovedFromGroupCopy); // C13b
+        rebuilt.add(row.localId);
+        continue;
+      }
       final userId = keyChangeLineUserId(row.localId);
       if (userId == null || bodyCache.get(row.localId) != null) continue;
       final name = (await _db.usersDao.getUserById(userId))?.displayName;

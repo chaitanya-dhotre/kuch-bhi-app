@@ -2,6 +2,7 @@ import 'package:drift/drift.dart' show BooleanExpressionOperators, OrderingTerm;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/theme/app_type.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_sheet.dart';
@@ -53,7 +54,7 @@ class ReactionBar extends ConsumerWidget {
 }
 
 /// Motion C5: chips already there at first paint stay still; a new one
-/// pops in on springSoft, a removed one shrinks to 0.8 and fades (120 ms).
+/// pops in on springPop, a removed one shrinks to 0.8 and fades (120 ms).
 class _ReactionRow extends StatefulWidget {
   const _ReactionRow({
     required this.groups,
@@ -144,7 +145,7 @@ class _ChipMotionState extends State<_ChipMotion>
   late final AnimationController _c = AnimationController(
     vsync: this,
     value: widget.popIn ? 0 : 1,
-    reverseDuration: WarmPopTokens.motionPress,
+    upperBound: 2, // room for the spring to go past 1
   );
   bool _started = false;
 
@@ -153,7 +154,7 @@ class _ChipMotionState extends State<_ChipMotion>
     super.didChangeDependencies();
     if (_started) return;
     _started = true;
-    if (widget.popIn) springTo(context, _c, WarmPopTokens.springSoft);
+    if (widget.popIn) springTo(context, _c, WarmPopTokens.springPop);
     if (widget.leaving) _leave();
   }
 
@@ -168,7 +169,8 @@ class _ChipMotionState extends State<_ChipMotion>
       WidgetsBinding.instance.addPostFrameCallback((_) => widget.onGone());
       return;
     }
-    _c.reverse(from: 1).whenComplete(() {
+    _c.value = 1;
+    _c.animateBack(0, duration: WarmPopTokens.motionPress).whenComplete(() {
       if (mounted) widget.onGone();
     });
   }
@@ -246,7 +248,7 @@ class _ReactionChip extends ConsumerWidget {
           child: _CountRoll(
             emoji: group.emoji,
             count: group.count,
-            style: TextStyle(fontSize: 13, height: 18 / 13, color: t.ink),
+            style: TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.ink),
           ),
         ),
         ),
@@ -484,8 +486,8 @@ class _ReactionDetailSheet extends ConsumerWidget {
                 Text(
                   r.name,
                   style: TextStyle(
-                    fontSize: 16,
-                    height: 22 / 16,
+                    fontSize: AppType.body,
+                    height: 22 / AppType.body,
                     fontWeight: FontWeight.w600,
                     color: t.ink,
                   ),
@@ -494,8 +496,8 @@ class _ReactionDetailSheet extends ConsumerWidget {
                   Text(
                     'You',
                     style: TextStyle(
-                      fontSize: 13,
-                      height: 18 / 13,
+                      fontSize: AppType.footnote,
+                      height: 18 / AppType.footnote,
                       color: t.inkSoft,
                     ),
                   ),

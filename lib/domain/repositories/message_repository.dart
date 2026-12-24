@@ -20,6 +20,30 @@ typedef AlbumSendItem = ({
   int? videoHeight,
 });
 
+/// A photo or video as it was picked, shot, edited or shared in: not shrunk
+/// yet. The repository takes the file over.
+class PickedMedia {
+  const PickedMedia(
+    this.file,
+    this.type, {
+    this.trimStart,
+    this.trimEnd,
+    this.sourceDuration,
+    this.formatHint,
+  });
+
+  final File file;
+  final String type; // 'image' | 'video'
+
+  /// Whole seconds; null = not trimmed.
+  final int? trimStart;
+  final int? trimEnd;
+  final int? sourceDuration;
+
+  /// The format of the photo before an edit exported it as PNG.
+  final String? formatHint;
+}
+
 abstract class MessageRepository {
   /// #74 tap-down predecrypt: warm the body cache for the newest [limit]
   /// body-rendering rows of [conversationId] when its list row is
@@ -90,6 +114,24 @@ abstract class MessageRepository {
     required List<AlbumSendItem> items,
     String? quality,
   });
+
+  /// Photos and videos as they were picked (wave 4, D8): in each chat at once,
+  /// two or more as an album, then shrunk (once, however many chats) and
+  /// uploaded, whether or not the screen that sent them is still there.
+  ///
+  /// [refused]: chats this account may not send to. [tooBig]: items that can't
+  /// be made small enough, [unreadable]: those that can't be opened; both are
+  /// left out. Throws `MediaTooBig` or `NoSpaceLeft` (nothing was sent), or
+  /// the first error when nothing is left to send.
+  Future<({Set<String> refused, int tooBig, int unreadable})> sendPicked({
+    required List<String> conversationIds,
+    required List<PickedMedia> items,
+    required String quality,
+  });
+
+  /// Chats with a photo, video, voice message or document that just failed
+  /// for good; its bubble offers Try again.
+  Stream<String> get uploadFailures;
 
   /// Stops an own media send that has not finished: the bubble and its
   /// files go, and a server copy is marked deleted for everyone. False when

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data' show BytesBuilder;
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -100,7 +101,12 @@ Future<Map<String, String>> _isoEncryptBytes(Map<String, dynamic> args) async {
     secretKey: key,
     nonce: nonce,
   );
-  final combined = <int>[...box.cipherText, ...box.mac.bytes];
+  // Bytes, not a plain list: for a 70 MB video that took 1.7 GB of memory
+  // instead of 0.6.
+  final combined = (BytesBuilder(copy: false)
+        ..add(box.cipherText)
+        ..add(box.mac.bytes))
+      .takeBytes();
   return {'ciphertext': base64.encode(combined), 'iv': base64.encode(nonce)};
 }
 
@@ -434,6 +440,8 @@ class EncryptionService with LegacyCrypto {
 
     final privB64 = await _storage.getPrivateKey();
     if (privB64 == null) {
+      // Set up without an old key (a phone that lost it before the date).
+      if (await hasIdentityKey()) return;
       throw Exception('[Enc] No local private key to backup.');
     }
     final privBytes = base64.decode(privB64);
@@ -718,10 +726,20 @@ class EncryptionService with LegacyCrypto {
   /// setup offline, and let key init upload a new public key over a backed-up
   /// one on a sign-in blip (K3). Treat `null` as "unknown", never as "no".
   Future<bool?> tryHasPocketBaseBackup(String userId) async {
+    final kind = await tryGetBackupKind(userId);
+    return kind == null ? null : kind != BackupKind.none;
+  }
+
+  /// Tri-state like [tryHasPocketBaseBackup]: null on ANY error.
+  Future<BackupKind?> tryGetBackupKind(String userId) async {
     try {
       final userRecord = await _pb.collection('users').getOne(userId);
       final encrypted = userRecord.getStringValue('private_key_encrypted');
-      if (encrypted.isNotEmpty) return true;
+      if (encrypted.isNotEmpty) {
+        return RegExp(r'^v\d+:').hasMatch(encrypted)
+            ? BackupKind.current
+            : BackupKind.legacy;
+      }
       // A blank key backup (blanked after the legacy deletion date, or by a
       // test-date build) still means "has a recovery key" when the account's
       // key bundle holds a reset key: route to Restore, never make a new key.
@@ -733,26 +751,14 @@ class EncryptionService with LegacyCrypto {
               fields: 'reset_key',
             );
       } on ClientException catch (e) {
-        if (e.statusCode == 404) return false; // no key_bundles: no reset key
+        // No key_bundles: no reset key.
+        if (e.statusCode == 404) return BackupKind.none;
         rethrow;
       }
       return rows.items.isNotEmpty &&
-          rows.items.first.getStringValue('reset_key').isNotEmpty;
-    } catch (e) {
-      debugPrint('[Enc] hasPocketBaseBackup check failed (unknown): $e');
-      return null;
-    }
-  }
-
-  /// Tri-state like [tryHasPocketBaseBackup]: null on ANY error.
-  Future<BackupKind?> tryGetBackupKind(String userId) async {
-    try {
-      final userRecord = await _pb.collection('users').getOne(userId);
-      final encrypted = userRecord.getStringValue('private_key_encrypted');
-      if (encrypted.isEmpty) return BackupKind.none;
-      return RegExp(r'^v\d+:').hasMatch(encrypted)
+              rows.items.first.getStringValue('reset_key').isNotEmpty
           ? BackupKind.current
-          : BackupKind.legacy;
+          : BackupKind.none;
     } catch (e) {
       debugPrint('[Enc] backup kind check failed (unknown): $e');
       return null;

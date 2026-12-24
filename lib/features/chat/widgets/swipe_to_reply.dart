@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/app_haptic.dart';
 
@@ -90,7 +91,7 @@ class _SwipeToReplyState extends State<SwipeToReply>
               child: Transform.scale(
                 scale: 0.6 + 0.4 * progress,
                 child: Icon(
-                  Icons.reply_rounded,
+                  AppIcons.reply,
                   color: context.t.accent,
                   size: 22,
                 ),

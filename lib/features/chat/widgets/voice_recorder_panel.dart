@@ -5,6 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../../../core/constants/app_constants.dart';
+import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/format_utils.dart';
 import '../../../core/widgets/app_button.dart';
@@ -22,7 +25,6 @@ class VoiceHoldStrip extends StatefulWidget {
     required this.dragX,
     required this.dragY,
     required this.cancelled,
-    required this.pulse,
   });
 
   final Duration elapsed;
@@ -30,7 +32,6 @@ class VoiceHoldStrip extends StatefulWidget {
   final double dragX;
   final double dragY;
   final bool cancelled;
-  final Animation<double> pulse;
 
   @override
   State<VoiceHoldStrip> createState() => _VoiceHoldStripState();
@@ -38,10 +39,15 @@ class VoiceHoldStrip extends StatefulWidget {
 
 class _VoiceHoldStripState extends State<VoiceHoldStrip>
     with SingleTickerProviderStateMixin {
-  // B2: the chevron nudges 4 dp up and back every 1.2 s (600 ms each way).
+  // B2: the chevron nudges 4 dp up and back every 1.2 s (600 ms each way),
+  // and the red dot breathes with it. Only while this strip shows: the
+  // composer ran the dot's loop all the time, so any open chat kept drawing.
   late final AnimationController _nudge = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 600),
+  );
+  late final Animation<double> _breath = _nudge.drive(
+    Tween<double>(begin: .7, end: 1).chain(CurveTween(curve: Curves.easeInOut)),
   );
   bool _motionInitialized = false;
   bool _reduced = false;
@@ -78,7 +84,6 @@ class _VoiceHoldStripState extends State<VoiceHoldStrip>
     final dragX = widget.dragX;
     final dragY = widget.dragY;
     final cancelled = widget.cancelled;
-    final pulse = widget.pulse;
     return ExcludeSemantics(
       child: SizedBox(
         height: 64,
@@ -92,14 +97,14 @@ class _VoiceHoldStripState extends State<VoiceHoldStrip>
                 children: [
                   reduced
                       ? _dot(t.error)
-                      : FadeTransition(opacity: pulse, child: _dot(t.error)),
+                      : FadeTransition(opacity: _breath, child: _dot(t.error)),
                   const SizedBox(width: 10),
                   Text(
                     formatMmSs(elapsed.inSeconds),
                     style: TextStyle(
                       color: t.ink,
-                      fontSize: 16,
-                      height: 22 / 16,
+                      fontSize: AppType.body,
+                      height: 22 / AppType.body,
                       fontWeight: FontWeight.w600,
                       fontFeatures: const [FontFeature.tabularFigures()],
                     ),
@@ -119,8 +124,8 @@ class _VoiceHoldStripState extends State<VoiceHoldStrip>
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: t.inkSoft,
-                        fontSize: 13,
-                        height: 18 / 13,
+                        fontSize: AppType.footnote,
+                        height: 18 / AppType.footnote,
                       ),
                     ),
                   ),
@@ -147,7 +152,7 @@ class _VoiceHoldStripState extends State<VoiceHoldStrip>
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       Icon(
-                        Icons.lock_open_outlined,
+                        AppIcons.unlocked,
                         color: t.inkSoft,
                         size: 20,
                       ),
@@ -158,7 +163,7 @@ class _VoiceHoldStripState extends State<VoiceHoldStrip>
                           child: child,
                         ),
                         child: Icon(
-                          Icons.keyboard_arrow_up,
+                          AppIcons.chevronUp,
                           color: t.inkSoft,
                           size: 20,
                         ),
@@ -180,7 +185,7 @@ class _VoiceHoldStripState extends State<VoiceHoldStrip>
                   child: SizedBox(
                     width: 48,
                     height: 48,
-                    child: Icon(Icons.mic, color: t.onAccent, size: 22),
+                    child: Icon(AppIcons.micOn, color: t.onAccent, size: 22),
                   ),
                 ),
               ),
@@ -349,12 +354,12 @@ class _VoiceRecorderPanelState extends State<VoiceRecorderPanel> {
           Semantics(
             header: true,
             child: Text(
-              'Voice note',
+              kMediaRowVoiceLabel,
               textAlign: TextAlign.center,
               style: TextStyle(
                 color: t.ink,
-                fontSize: 16,
-                height: 22 / 16,
+                fontSize: AppType.body,
+                height: 22 / AppType.body,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -386,8 +391,8 @@ class _VoiceRecorderPanelState extends State<VoiceRecorderPanel> {
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               color: t.inkSoft,
-                              fontSize: 13,
-                              height: 18 / 13,
+                              fontSize: AppType.footnote,
+                              height: 18 / AppType.footnote,
                             ),
                           ),
                         ),
@@ -429,8 +434,8 @@ class _VoiceRecorderPanelState extends State<VoiceRecorderPanel> {
                 formatMmSs(shownSeconds),
                 style: TextStyle(
                   color: t.ink,
-                  fontSize: 28,
-                  height: 34 / 28,
+                  fontSize: AppType.title1,
+                  height: 34 / AppType.title1,
                   fontWeight: FontWeight.w700,
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
@@ -446,8 +451,8 @@ class _VoiceRecorderPanelState extends State<VoiceRecorderPanel> {
                 size: 56,
                 background: t.surface2,
                 foreground: t.ink,
-                icon: Icons.close,
-                label: 'Delete voice note',
+                icon: AppIcons.close,
+                label: 'Delete voice message',
                 onTap: widget.isSending ? null : widget.onDelete,
               ),
               const SizedBox(width: 32),
@@ -457,19 +462,19 @@ class _VoiceRecorderPanelState extends State<VoiceRecorderPanel> {
                 background: t.accent,
                 foreground: t.onAccent,
                 icon: widget.mode == VoiceRecorderPanelMode.locked
-                    ? Icons.pause
+                    ? AppIcons.pause
                     : widget.mode == VoiceRecorderPanelMode.paused
-                    ? Icons.mic
+                    ? AppIcons.micOn
                     : _playing
-                    ? Icons.pause
-                    : Icons.play_arrow,
+                    ? AppIcons.pause
+                    : AppIcons.play,
                 label: widget.mode == VoiceRecorderPanelMode.locked
                     ? 'Pause recording'
                     : widget.mode == VoiceRecorderPanelMode.paused
                     ? 'Resume recording'
                     : _playing
-                    ? 'Pause voice note'
-                    : 'Play voice note',
+                    ? 'Pause voice message'
+                    : 'Play voice message',
                 onTap: widget.isSending
                     ? null
                     : (isPreview ? _togglePlay : widget.onCenter),
@@ -481,8 +486,8 @@ class _VoiceRecorderPanelState extends State<VoiceRecorderPanel> {
                 size: 56,
                 background: t.accent,
                 foreground: t.onAccent,
-                icon: Icons.send_rounded,
-                label: 'Send voice note',
+                icon: AppIcons.send,
+                label: 'Send voice message',
                 onTap: widget.isSending ? null : widget.onSend,
                 busy: widget.isSending,
               ),

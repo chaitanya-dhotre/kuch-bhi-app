@@ -1,4 +1,6 @@
 import 'dart:io';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../chat/voice_body.dart';
 
 import 'package:flutter/material.dart';
@@ -11,14 +13,16 @@ import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/busy_spinner.dart';
 import '../../../core/widgets/change_motion.dart';
 import '../../../core/widgets/empty_state.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../data/local/database/app_database.dart';
 import '../../../domain/entities/message.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart';
 import '../../chat/chat_run_grouping.dart' show albumLabel;
 import '../../chat/providers/chat_provider.dart';
 import '../../chat/providers/message_body_provider.dart';
+import '../../chat/show_in_chat.dart';
 import '../../chat/widgets/message_body_text.dart';
+import '../../mascot/capy.dart' show CapyAct;
 import '../../stickers/sticker_widgets.dart';
 
 final _starredProvider = FutureProvider.autoDispose
@@ -95,90 +99,77 @@ final _starredEntriesProvider =
 
 
 class StarredMessagesScreen extends ConsumerWidget {
-  const StarredMessagesScreen({
-    super.key,
-    required this.conversationId,
-    this.onJump,
-  });
+  const StarredMessagesScreen({super.key, required this.conversationId});
   final String conversationId;
-  /// Called when the user taps a card to jump to that message in the chat.
-  final void Function(Message)? onJump;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final entriesAsync = ref.watch(_starredEntriesProvider(conversationId));
+    final conv = ref.watch(conversationStreamProvider(conversationId)).valueOrNull;
     void refresh() {
       ref.invalidate(_starredProvider(conversationId));
       ref.invalidate(_starredEntriesProvider(conversationId));
     }
 
     return Scaffold(
-      appBar: pageAppBar(
-        context,
-        'Starred Messages',
+      body: FloatingPage(
+        title: 'Starred messages',
         actions: [
-          IconButton(
-            tooltip:  'Refresh', // A7
-            icon:     const Icon(Icons.refresh),
+          FloatingButton(
+            tooltip: 'Refresh', // A7
+            icon: AppIcons.retry,
             onPressed: refresh,
           ),
         ],
-      ),
-      body: entriesAsync.when(
-        loading: () => const Center(child: BusySpinner()),
-        // R7: plain copy and a Retry, never the exception.
-        error:   (_, __) => EmptyState(
-          title: "Couldn't load starred messages.",
-          subtitle: kConnectionRetryCopy,
-          // The mascot does not fit at 200% text on a 360dp phone.
-          withMascot: false,
-          action: AppButton(
-            onPressed: refresh,
-            child: const Text('Retry'),
+        child: entriesAsync.when(
+          loading: () => const Center(child: BusySpinner()),
+          // R7: plain copy and a Retry, never the exception.
+          error:   (_, __) => EmptyState(
+            title: "Couldn't load starred messages",
+            subtitle: kConnectionRetryCopy,
+            act: CapyAct.worried,
+            action: AppButton(
+              onPressed: refresh,
+              child: const Text('Retry'),
+            ),
           ),
-        ),
-        // E1: the list stays mounted when empty, so the last card can leave.
-        data:    (entries) => Stack(
-          children: [
-            if (entries.isEmpty)
-              Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.star_outline, size: 64,
-                        color: context.t.ink.withValues(alpha: 0.2)),
-                    const SizedBox(height: 12),
-                    Text('No starred messages',
-                        style: TextStyle(
-                          color: context.t.ink.withValues(alpha: 0.4),
-                        )),
-                  ],
-                ),
+          // E1: the list stays mounted when empty, so the last card can leave.
+          data:    (entries) => Stack(
+            children: [
+              ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  const TopRoom(),
+                  LeavingColumn<_StarredEntry>(
+                    key: const ValueKey('starred'),
+                    items: entries,
+                    idOf: (e) => e.cover.localId,
+                    separator: const SizedBox(height: 8),
+                    itemBuilder: (_, entry) => _StarredCard(
+                      entry: entry,
+                      onJump: conv == null
+                          ? null
+                          : () => showInChat(
+                              context,
+                              ref,
+                              conv,
+                              messageId:
+                                  entry.cover.serverId ?? entry.cover.localId,
+                              close: true,
+                            ),
+                    ),
+                  ),
+                ],
               ),
-            ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                LeavingColumn<_StarredEntry>(
-                  key: const ValueKey('starred'),
-                  items: entries,
-                  idOf: (e) => e.cover.localId,
-                  separator: const SizedBox(height: 8),
-                  itemBuilder: (_, entry) => _StarredCard(
-                    entry: entry,
-                    onJump: onJump != null
-                        ? () {
-                            Navigator.of(context).pop();
-                            // Give the chat screen one frame to remount before scrolling
-                            WidgetsBinding.instance.addPostFrameCallback((_) {
-                              onJump!(entry.cover);
-                            });
-                          }
-                        : null,
+              if (entries.isEmpty)
+                const Positioned.fill(
+                  child: EmptyState(
+                    title: 'No starred messages yet',
+                    subtitle: 'Hold a message and choose Star to find it here.',
                   ),
                 ),
-              ],
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -253,12 +244,12 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
         children: [
           Row(
             children: [
-              Icon(Icons.star, color: context.t.accentText, size: 14),
+              Icon(AppIcons.starOn, color: context.t.accentText, size: 14),
               const SizedBox(width: 8),
               Text(
                 isMine ? 'You' : 'Contact',
                 style: TextStyle(
-                  fontSize:   13,
+                  fontSize: AppType.footnote,
                   height:     18 / 13,
                   fontWeight: FontWeight.w600,
                   color:      context.t.inkSoft,
@@ -266,10 +257,10 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
               ),
               const Spacer(),
               Text(
-                DateFormat('MMM d, HH:mm')
+                DateFormat('d MMM, HH:mm')
                     .format(_cover.createdAt.toLocal()),
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: AppType.caption2,
                   color:    context.t.ink.withValues(alpha: 0.5),
                 ),
               ),
@@ -283,7 +274,7 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
               child: Text(
               'Tap to jump to message',
               style: TextStyle(
-                fontSize: 11,
+                fontSize: AppType.caption2,
                 color:    context.t.ink.withValues(alpha: 0.35),
               ),
             ),
@@ -310,15 +301,15 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
       case 'image':
         if (msg.serverId != null) return _buildImageContent();
         return _mediaRow(
-            context, Icons.camera_alt_outlined, kMediaRowPhotoLabel);
+            context, AppIcons.camera, kMediaRowPhotoLabel);
       case 'video':
         return _mediaRow(
-            context, Icons.videocam_outlined, kMediaRowVideoLabel);
+            context, AppIcons.video, kMediaRowVideoLabel);
       case 'voice':
         final dur = voiceBodyText(body).replaceFirst('🎤', '').trim();
         return _mediaRow(
           context,
-          Icons.mic_none,
+          AppIcons.mic,
           dur.isNotEmpty && dur != kMediaRowVoiceLabel
               ? voiceMessageRowCopy(dur)
               : kMediaRowVoiceLabel,
@@ -326,7 +317,7 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
       case 'document':
         return _mediaRow(
           context,
-          Icons.description_outlined,
+          AppIcons.documentText,
           body.isNotEmpty ? body : kMediaRowDocumentLabel,
         );
       case 'sticker':
@@ -340,7 +331,7 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 15,
+                  fontSize: AppType.subheadline,
                   color: context.t.ink.withValues(alpha: 0.7),
                 ),
               ),
@@ -369,7 +360,7 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
     }
     final thumb = _thumbFile;
     if (thumb == null) {
-      return _mediaRow(context, Icons.photo_library_outlined, label);
+      return _mediaRow(context, AppIcons.photos, label);
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -385,7 +376,7 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
           ),
         ),
         const SizedBox(height: 8),
-        _mediaRow(context, Icons.photo_library_outlined, label),
+        _mediaRow(context, AppIcons.photos, label),
       ],
     );
   }
@@ -402,7 +393,7 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 15, color: color),
+            style: TextStyle(fontSize: AppType.subheadline, color: color),
           ),
         ),
       ],
@@ -421,7 +412,7 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
     if (_thumbFile == null) {
       return _mediaRow(
         context,
-        Icons.camera_alt_outlined,
+        AppIcons.camera,
         // Reuse any caption/body if present, otherwise just the label.
         (_cover.decryptedBody ?? '').isNotEmpty
             ? _cover.decryptedBody!
@@ -439,7 +430,7 @@ class _StarredCardState extends ConsumerState<_StarredCard> {
         // through to the same icon row so the user always sees context.
         errorBuilder: (_, __, ___) => _mediaRow(
           context,
-          Icons.camera_alt_outlined,
+          AppIcons.camera,
           (_cover.decryptedBody ?? '').isNotEmpty
               ? _cover.decryptedBody!
               : kMediaRowPhotoLabel,

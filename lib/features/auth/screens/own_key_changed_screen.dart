@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_dialog.dart';
@@ -41,10 +43,9 @@ class _OwnKeyChangedScreenState extends ConsumerState<OwnKeyChangedScreen> {
   Future<void> _restore() async {
     final ok = await showConfirmDialog(
       context: context,
-      title: 'Use the new code?',
+      title: 'Restore on this phone?',
       body:
-          "This phone's key will be removed. Messages only open again after "
-          'you restore with your recovery key.',
+          'Messages here stay locked until you type your new recovery key.',
       confirmLabel: 'Continue',
     );
     if (!ok || !mounted) return;
@@ -72,7 +73,7 @@ class _OwnKeyChangedScreenState extends ConsumerState<OwnKeyChangedScreen> {
                       shape: BoxShape.circle,
                     ),
                     child: Icon(
-                      Icons.shield_outlined,
+                      AppIcons.shield,
                       size: 32,
                       color: t.accentText,
                     ),
@@ -85,8 +86,8 @@ class _OwnKeyChangedScreenState extends ConsumerState<OwnKeyChangedScreen> {
                     'Your security code changed',
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      fontSize: 24,
-                      height: 30 / 24,
+                      fontSize: AppType.title1,
+                      height: 34 / AppType.title1,
                       fontWeight: FontWeight.w700,
                       color: t.ink,
                     ),
@@ -94,14 +95,14 @@ class _OwnKeyChangedScreenState extends ConsumerState<OwnKeyChangedScreen> {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  "Your account has a new code that this phone didn't make. "
-                  'If you started fresh on another phone, restore here with '
-                  "your new recovery key. If you didn't, keep this phone's "
-                  'code; your friends will see it change back.',
+                  'Your account was set up again, but not on this phone. If '
+                  'that was you, restore here with your new recovery key. If '
+                  "it wasn't, keep this phone's code and change your "
+                  'password. Your friends will see the code change back.',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 15,
-                    height: 22 / 15,
+                    fontSize: AppType.subheadline,
+                    height: 22 / AppType.subheadline,
                     color: t.inkSoft,
                   ),
                 ),

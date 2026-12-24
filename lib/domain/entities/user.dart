@@ -61,6 +61,19 @@ class User {
     );
   }
 
+  Object get _all => (
+    (id, displayName, username, email, friendCode, avatarUrl, about),
+    (publicKey, isOnline, lastSeen, createdAt, groupRole, deletedAt),
+  );
+
+  /// By value, like `Message`.
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) || other is User && other._all == _all;
+
+  @override
+  int get hashCode => _all.hashCode;
+
   @override
   String toString() => 'User(id: $id, displayName: $displayName, '
       'friendCode: $friendCode, groupRole: $groupRole)';

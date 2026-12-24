@@ -90,12 +90,13 @@ SharedKind sharedKindOf(String mime, String name) {
 int get shareMaxBytes => AppConstants.maxFileSizeMb * 1024 * 1024;
 
 /// C2 then C3: the first 20 in shared order, then known sizes over 100 MB
-/// out. An unknown size is left to the copy's byte limit.
+/// out. An unknown size is left to the copy's byte limit. A video gets
+/// smaller (wave 4), so its size now says nothing.
 SharePlan planShare(ShareInPayload share) {
   final capped = share.items.take(AppConstants.maxAlbumItems).toList();
   final kept = [
     for (final i in capped)
-      if (i.size <= shareMaxBytes) i,
+      if (i.kind == SharedKind.video || i.size <= shareMaxBytes) i,
   ];
   return SharePlan(
     items: kept,

@@ -10,13 +10,15 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../../core/constants/app_strings.dart';
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/app_haptic.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_dialog.dart';
 import '../../../core/widgets/app_toast.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/settings_tile.dart';
 import '../../../core/widgets/skeleton.dart';
@@ -24,6 +26,7 @@ import '../../../domain/entities/user.dart';
 import '../../../features/auth/providers/auth_provider.dart';
 import '../../../features/auth/providers/encryption_sync_provider.dart'
     show historyBackupHomeProvider;
+import '../../../features/auth/widgets/sign_out_sheet.dart';
 import '../../../services/history_backup_service.dart';
 
 /// K1: "K B 7 Q 2 X" so a screen reader says the code digit by digit.
@@ -134,7 +137,7 @@ class ProfileHeader extends StatelessWidget {
               ),
               Text(
                 '@${user.username}',
-                style: TextStyle(fontSize: 15, height: 22 / 15, color: t.inkSoft),
+                style: TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: t.inkSoft),
               ),
               if (about.isNotEmpty) ...[
                 const SizedBox(height: 12),
@@ -143,7 +146,7 @@ class ProfileHeader extends StatelessWidget {
                   textAlign: TextAlign.center,
                   maxLines: 4,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 15, height: 22 / 15, color: t.ink),
+                  style: TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: t.ink),
                 ),
               ],
             ],
@@ -152,21 +155,6 @@ class ProfileHeader extends StatelessWidget {
       ],
     );
   }
-}
-
-/// The one sign-out confirm (Profile, and Sign in again's "Sign out of this
-/// phone"): yes runs the full wipe.
-Future<void> confirmSignOut(BuildContext context, WidgetRef ref) async {
-  final ok = await showConfirmDialog(
-    context: context,
-    title: 'Sign out?',
-    body:
-        'This clears your chats from this phone. You can sign back in any time.',
-    confirmLabel: 'Sign out',
-    confirmIcon: Icons.logout,
-    destructive: true,
-  );
-  if (ok == true) await ref.read(authProvider.notifier).signOut();
 }
 
 /// Signal P3: whether the history backup is on (setting `history_backup_on`).
@@ -182,10 +170,12 @@ class HistoryBackupTile extends ConsumerWidget {
   Future<void> _set(BuildContext context, WidgetRef ref, bool on) async {
     final backup = ref.read(historyBackupServiceProvider);
     if (!on) {
+      final locked = await backup.restoreOwed();
+      if (!context.mounted) return;
       final ok = await showConfirmDialog(
         context: context,
         title: kHistoryBackupOffTitle,
-        body: kHistoryBackupOffBody,
+        body: locked ? kHistoryBackupOffLockedBody : kHistoryBackupOffBody,
         confirmLabel: 'Turn off',
         destructive: true,
       );
@@ -213,7 +203,7 @@ class HistoryBackupTile extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final on = ref.watch(historyBackupOnProvider).valueOrNull ?? true;
     return SettingsTile(
-      icon: Icons.history_rounded,
+      icon: AppIcons.historyBackup,
       title: kHistoryBackupRow,
       subtitle: kHistoryBackupOffNote,
       trailing: Switch(value: on, onChanged: (v) => _set(context, ref, v)),
@@ -233,24 +223,30 @@ class ProfileScreen extends ConsumerWidget {
 
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: pageAppBar(context, 'Profile', actions: [
-        IconButton(
-          tooltip: 'Settings',
-          icon: Icon(Icons.settings_outlined, color: t.ink),
-          onPressed: () => context.push(AppRoutes.settings),
-        ),
-      ]),
-      body: user == null ? const _ProfileSkeleton() : _body(context, ref, user),
+      body: FloatingPage(
+        title: 'Profile',
+        titleShown: false,
+        actions: [
+          FloatingButton(
+            tooltip: 'Settings',
+            icon: AppIcons.settings,
+            onPressed: () => context.push(AppRoutes.settings),
+          ),
+        ],
+        child: user == null
+            ? const _ProfileSkeleton()
+            : _body(context, ref, user),
+      ),
     );
   }
 
   Widget _body(BuildContext context, WidgetRef ref, User user) {
     final t = context.t;
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
       child: Column(
         children: [
-          const SizedBox(height: 16),
+          const TopRoom(),
           ProfileHeader(
             user: user,
             onAvatarTap: () => context.push(AppRoutes.editProfile),
@@ -275,8 +271,8 @@ class ProfileScreen extends ConsumerWidget {
                 Text(
                   'YOUR FRIEND CODE',
                   style: TextStyle(
-                    fontSize: 11,
-                    height: 14 / 11,
+                    fontSize: AppType.caption2,
+                    height: 14 / AppType.caption2,
                     fontWeight: FontWeight.w600,
                     color: t.inkSoft,
                   ),
@@ -294,8 +290,8 @@ class ProfileScreen extends ConsumerWidget {
                       child: Text(
                         user.friendCode,
                         style: TextStyle(
-                          fontSize: 28,
-                          height: 34 / 28,
+                          fontSize: AppType.title1,
+                          height: 34 / AppType.title1,
                           fontWeight: FontWeight.w700,
                           letterSpacing: 4,
                           color: t.ink,
@@ -313,7 +309,7 @@ class ProfileScreen extends ConsumerWidget {
                           onPressed: () => unawaited(
                             shareFriendCode(context, user.friendCode),
                           ),
-                          icon: Icon(Icons.share_outlined, color: t.ink),
+                          icon: Icon(AppIcons.share, color: t.ink),
                         ),
                       ],
                     ),
@@ -352,8 +348,8 @@ class ProfileScreen extends ConsumerWidget {
                         const Text(
                           'Scan to add me on Kuch Bhi',
                           style: TextStyle(
-                            fontSize: 13,
-                            height: 18 / 13,
+                            fontSize: AppType.footnote,
+                            height: 18 / AppType.footnote,
                             color: WarmPopTokens.inkSoft,
                           ),
                         ),
@@ -367,9 +363,9 @@ class ProfileScreen extends ConsumerWidget {
           const SectionHeader('Account'),
           SettingsGroup(children: [
             SettingsTile(
-              icon: Icons.lock_reset_outlined,
+              icon: AppIcons.key,
               title: 'Recovery key',
-              trailing: Icon(Icons.chevron_right, color: t.inkFaint),
+              trailing: Icon(AppIcons.chevronRight, size: 18, color: t.inkFaint),
               onTap: () => context.push(AppRoutes.backupPinChange),
             ),
             const HistoryBackupTile(),
@@ -377,7 +373,7 @@ class ProfileScreen extends ConsumerWidget {
           const SizedBox(height: 12),
           SettingsGroup(children: [
             SettingsTile(
-              icon: Icons.logout,
+              icon: AppIcons.signOut,
               title: 'Sign out',
               destructive: true,
               onTap: () => confirmSignOut(context, ref),
@@ -397,10 +393,10 @@ class _ProfileSkeleton extends StatelessWidget {
     // A7: one SkeletonGroup, so every block breathes on one clock.
     return const SkeletonGroup(
       child: Padding(
-        padding: EdgeInsets.all(24),
+        padding: EdgeInsets.symmetric(horizontal: 24),
         child: Column(
           children: [
-            SizedBox(height: 16),
+            TopRoom(),
             Skeleton(height: 96, width: 96, radius: 48),
             SizedBox(height: 16),
             Skeleton(height: 20, width: 160),
@@ -452,7 +448,7 @@ class _CopyCodeButtonState extends State<_CopyCodeButton> {
       icon: AnimatedSwitcher(
         duration: motionOf(context, WarmPopTokens.motionFast),
         child: Icon(
-          copied ? Icons.check : Icons.copy_outlined,
+          copied ? AppIcons.check : AppIcons.copy,
           key: ValueKey(copied),
           color: context.t.ink,
         ),

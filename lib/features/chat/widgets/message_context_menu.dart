@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/decrypt/body_cache.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/utils/app_haptic.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_dialog.dart';
@@ -40,7 +42,7 @@ Future<bool> confirmAndDeleteForMe(
         ? 'This message will be deleted for you only.'
         : 'These messages will be deleted for you only.',
     confirmLabel: 'Delete',
-    confirmIcon: Icons.delete_outline,
+    confirmIcon: AppIcons.delete,
     destructive: true,
   );
   if (!ok) return false;
@@ -271,8 +273,8 @@ Widget _previewRow(
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: context.t.ink,
-                fontSize: 15,
-                height: 22 / 15,
+                fontSize: AppType.body,
+                height: 22 / AppType.body,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -298,7 +300,7 @@ Widget _conversationPreview(BuildContext context, Object preview) {
     preview.toString(),
     maxLines: 1,
     overflow: TextOverflow.ellipsis,
-    style: TextStyle(fontSize: 13, height: 18 / 13, color: context.t.inkSoft),
+    style: TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: context.t.inkSoft),
   );
 }
 
@@ -418,17 +420,17 @@ class _ContextSheet extends ConsumerWidget {
       bubble: bubble,
       menuKey: const Key('message-context-menu'),
       bar: bar,
-      rows: [
+      rows: (selectText) => [
         // W8 §4: TalkBack's first stop in the list.
         if (MediaQuery.accessibleNavigationOf(context))
           _tile(
-            Icons.close_rounded,
+            AppIcons.close,
             'Close',
             () => Navigator.of(context).pop(),
             key: const Key('message-menu-close'),
           ),
 
-        _tile(Icons.reply_rounded, 'Reply', () {
+        _tile(AppIcons.reply, 'Reply', () {
           parentRef
               .read(replyProvider(message.conversationId).notifier)
               .state = message;
@@ -436,7 +438,7 @@ class _ContextSheet extends ConsumerWidget {
         }, key: const Key('message-menu-reply')),
 
         if (toForward.isNotEmpty)
-          _tile(Icons.shortcut_rounded, 'Forward', () {
+          _tile(AppIcons.forward, 'Forward', () {
             Navigator.of(context).pop();
             if (hostContext.mounted) {
               unawaited(forwardWithPicker(hostContext, toForward));
@@ -444,18 +446,30 @@ class _ContextSheet extends ConsumerWidget {
           }, key: const Key('message-menu-forward')),
 
         if (onSelect != null)
-          _tile(Icons.checklist_rounded, 'Select', () {
+          _tile(AppIcons.select, 'Select', () {
             onSelect!.call();
             Navigator.of(context).pop();
           }, key: const Key('message-menu-select')),
 
         // J2.4.1: a sticker's body is its wire id, not text to copy.
         if (!isAlbum && body.isNotEmpty && message.type != 'sticker')
-          _tile(Icons.copy_outlined, 'Copy', () {
+          _tile(AppIcons.copy, 'Copy', () {
             Clipboard.setData(ClipboardData(text: body));
             _afterAction(context);
             showToast(context, 'Copied');
           }, key: const Key('message-menu-copy')),
+
+        // Wave 6: a part of it, picked in the lifted message itself.
+        if (selectText != null &&
+            !isAlbum &&
+            message.type == 'text' &&
+            body.isNotEmpty)
+          _tile(
+            AppIcons.font,
+            'Select text',
+            selectText,
+            key: const Key('message-menu-select-text'),
+          ),
 
         // W8 C: who has read it, for your own sent message.
         if (!isAlbum &&
@@ -463,7 +477,7 @@ class _ContextSheet extends ConsumerWidget {
             message.serverId != null &&
             !message.isDeletedForEveryone)
           _tile(
-            Icons.info_outline,
+            AppIcons.info,
             'Info',
             () {
               Navigator.of(context).pop();
@@ -474,7 +488,7 @@ class _ContextSheet extends ConsumerWidget {
           ),
 
         _tile(
-          allStarred ? Icons.star : Icons.star_outline,
+          allStarred ? AppIcons.starOn : AppIcons.star,
           allStarred ? 'Unstar' : 'Star',
           () async {
             if (isAlbum) {
@@ -492,7 +506,7 @@ class _ContextSheet extends ConsumerWidget {
         ),
 
         _tile(
-          message.isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+          message.isPinned ? AppIcons.pinOn : AppIcons.pin,
           message.isPinned ? 'Unpin' : 'Pin',
           () async {
             try {
@@ -519,7 +533,7 @@ class _ContextSheet extends ConsumerWidget {
         ),
 
         _tile(
-          Icons.delete_outline,
+          AppIcons.delete,
           'Delete for me',
           () async {
             if (isAlbum) {
@@ -545,7 +559,7 @@ class _ContextSheet extends ConsumerWidget {
 
         if (canDeleteEveryone)
           _tile(
-            Icons.delete_forever_outlined,
+            AppIcons.delete,
             'Delete for everyone',
             () async {
               if (isAlbum) {
@@ -555,7 +569,7 @@ class _ContextSheet extends ConsumerWidget {
                   body:
                       'These messages will be deleted for everyone in this chat.',
                   confirmLabel: 'Delete',
-                  confirmIcon: Icons.delete_outline,
+                  confirmIcon: AppIcons.delete,
                   destructive: true,
                 );
                 if (!ok) return;
@@ -589,7 +603,7 @@ class _ContextSheet extends ConsumerWidget {
         // cancelled in one go; already-sent items stay.
         if (unsent.isNotEmpty)
           _tile(
-            Icons.cancel_outlined,
+            AppIcons.cancelSending,
             'Cancel sending',
             () async {
               for (final row in unsent) {
@@ -612,7 +626,7 @@ class _ContextSheet extends ConsumerWidget {
       title: 'Delete message?',
       body: body,
       confirmLabel: 'Delete',
-      confirmIcon: Icons.delete_outline,
+      confirmIcon: AppIcons.delete,
       destructive: true,
     );
   }
@@ -660,7 +674,7 @@ class _ContextSheet extends ConsumerWidget {
       label: 'More reactions',
       outlined: true,
       onTap: onTap,
-      child: Icon(Icons.add, size: 22, color: context.t.inkSoft),
+      child: Icon(AppIcons.add, size: 22, color: context.t.inkSoft),
     );
   }
 

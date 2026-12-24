@@ -5,6 +5,7 @@ import 'package:flutter/semantics.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_toast.dart';
@@ -13,10 +14,10 @@ import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../core/widgets/skeleton.dart';
 import '../../../core/widgets/status_banner.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../domain/entities/friend_request.dart';
 import '../../../domain/entities/group_invite.dart';
-import '../../../features/mascot/capy_spots.dart';
+import '../../../features/mascot/capy.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../home/screens/add_friend_screen.dart';
 import '../providers/friend_request_provider.dart';
@@ -45,26 +46,25 @@ class _FriendRequestsScreenState extends ConsumerState<FriendRequestsScreen> {
 
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: pageAppBar(context, 'Requests'),
-      body: Column(
-        children: [
-          _OfflineStrip(visible: !online),
-          Expanded(
-            child: SafeArea(
-              top: false,
-              child: RefreshIndicator(
-                color: t.accent,
-                onRefresh: _refreshAll,
-                child: _buildList(
-                  context,
-                  requests: requests,
-                  invites: invites,
-                  online: online,
-                ),
+      body: FloatingPage(
+        title: 'Requests',
+        below: OfflineNote(visible: !online),
+        child: SafeArea(
+          top: false,
+          child: Builder(
+            builder: (context) => RefreshIndicator(
+              color: t.accent,
+              edgeOffset: MediaQuery.paddingOf(context).top,
+              onRefresh: _refreshAll,
+              child: _buildList(
+                context,
+                requests: requests,
+                invites: invites,
+                online: online,
               ),
             ),
           ),
-        ],
+        ),
       ),
     );
   }
@@ -80,11 +80,10 @@ class _FriendRequestsScreenState extends ConsumerState<FriendRequestsScreen> {
     final hasRows = friendRows.isNotEmpty || inviteRows.isNotEmpty;
     final bothFailed = requests.hasError && invites.hasError && !hasRows;
     if (bothFailed) {
-      return _scrollableState(
-        context,
-        EmptyState(
-          mascot: capySpot('X5').build(),
-          title: "Couldn't load requests.",
+      return EmptyPage(
+        child: EmptyState(
+          act: CapyAct.worried,
+          title: "Couldn't load requests",
           subtitle: kConnectionRetryCopy,
           action: AppButton(
             onPressed: () => unawaited(
@@ -117,7 +116,7 @@ class _FriendRequestsScreenState extends ConsumerState<FriendRequestsScreen> {
             child: StatusBanner(
               message: "Some requests didn't load.",
               leading: Icon(
-                Icons.warning_amber_rounded,
+                AppIcons.warning,
                 size: 18,
                 color: context.t.accentText,
               ),
@@ -153,7 +152,13 @@ class _FriendRequestsScreenState extends ConsumerState<FriendRequestsScreen> {
     );
 
     if (inviteRows.isNotEmpty) {
-      children.add(SectionHeader('Group invites', count: inviteRows.length));
+      children.add(
+        SectionHeader(
+          'Group invites',
+          count: inviteRows.length,
+          start: 28,
+        ),
+      );
     }
     children.add(
       LeavingColumn<GroupInvite>(
@@ -185,39 +190,34 @@ class _FriendRequestsScreenState extends ConsumerState<FriendRequestsScreen> {
           ),
         ),
       );
-    } else if (!hasRows && settled && !partialFailure) {
-      children.add(_emptyState(context));
     }
 
-    return ListView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(0, 12, 0, 24),
-      children: children,
-    );
-  }
-
-  Widget _scrollableState(BuildContext context, Widget child) {
-    return ListView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.only(bottom: 24),
+    final empty = !hasRows && settled && !partialFailure && !sourceLoading;
+    // The list stays mounted under it, so the last card can leave.
+    return Stack(
       children: [
-        SizedBox(height: MediaQuery.sizeOf(context).height * .58, child: child),
-      ],
-    );
-  }
-
-  Widget _emptyState(BuildContext context) {
-    return SizedBox(
-      height: MediaQuery.sizeOf(context).height * .58,
-      child: EmptyState(
-        mascot: capySpot('X4').build(),
-        title: kNoPendingRequestsCopy,
-        subtitle: 'Friend requests and group invites will show up here.',
-        action: AppButton(
-          onPressed: _openAddFriend,
-          child: const Text(kAddFriendCtaLabel),
+        Positioned.fill(
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(0, 12, 0, 24),
+            children: [const TopRoom(), ...children],
+          ),
         ),
-      ),
+        if (empty)
+          Positioned.fill(
+            child: EmptyPage(
+              child: EmptyState(
+                title: kNoPendingRequestsCopy,
+                subtitle:
+                    'Friend requests and group invites will show up here.',
+                action: AppButton(
+                  onPressed: _openAddFriend,
+                  child: const Text(kAddFriendCtaLabel),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
@@ -378,47 +378,6 @@ class _FriendRequestsScreenState extends ConsumerState<FriendRequestsScreen> {
   static String _safeGroupName(String value) {
     final trimmed = value.trim();
     return trimmed.isEmpty ? 'Group' : trimmed;
-  }
-}
-
-class _OfflineStrip extends StatelessWidget {
-  const _OfflineStrip({required this.visible});
-
-  final bool visible;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.t;
-    return AnimatedSwitcher(
-      duration: motionOf(context, WarmPopTokens.motionBase),
-      child: visible
-          ? Semantics(
-              key: const ValueKey('requests-offline-strip'),
-              container: true,
-              label: kOfflineActionsCopy,
-              child: Container(
-                width: double.infinity,
-                color: t.accentSoft,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.cloud_off_outlined, size: 18, color: t.inkSoft),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        kOfflineActionsCopy,
-                        style: TextStyle(fontSize: 13, color: t.ink),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : const SizedBox.shrink(key: ValueKey('requests-online-space')),
-    );
   }
 }
 

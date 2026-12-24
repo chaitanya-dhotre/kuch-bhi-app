@@ -2,10 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_dialog.dart';
 import '../../../core/widgets/app_sheet.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../core/widgets/skeleton.dart';
 import '../../../domain/entities/message.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
@@ -106,7 +107,7 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
       builder: (sheetContext) => AppSheetChrome(
         children: [
           SheetActionRow(
-            icon: Icons.reply_rounded,
+            icon: AppIcons.reply,
             label: 'Reply',
             onTap: () {
               Navigator.of(sheetContext).pop();
@@ -116,7 +117,7 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
             },
           ),
           SheetActionRow(
-            icon: Icons.checklist_rounded,
+            icon: AppIcons.select,
             label: 'Select',
             onTap: () {
               Navigator.of(sheetContext).pop();
@@ -124,7 +125,7 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
             },
           ),
           SheetActionRow(
-            icon: Icons.delete_outline,
+            icon: AppIcons.delete,
             label: 'Delete for me',
             destructive: true,
             onTap: () async {
@@ -134,7 +135,7 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
                 title: 'Delete message?',
                 body: 'This message will be deleted for you only.',
                 confirmLabel: 'Delete',
-                confirmIcon: Icons.delete_outline,
+                confirmIcon: AppIcons.delete,
                 destructive: true,
               );
               if (!ok) return;
@@ -143,7 +144,7 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
           ),
           if (isMine)
             SheetActionRow(
-              icon: Icons.delete_forever_outlined,
+              icon: AppIcons.delete,
               label: 'Delete for everyone',
               destructive: true,
               enabled: online,
@@ -156,7 +157,7 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
                   body:
                       'This message will be deleted for everyone in this chat.',
                   confirmLabel: 'Delete',
-                  confirmIcon: Icons.delete_outline,
+                  confirmIcon: AppIcons.delete,
                   destructive: true,
                 );
                 if (!ok) return;
@@ -251,35 +252,14 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
       },
       child: Scaffold(
         backgroundColor: context.t.bg,
-        appBar: _selecting
-            ? _selectionBar(context, allOwn)
-            : pageAppBar(
-                context,
-                isMine ? 'You' : widget.senderName,
-                bottom: PreferredSize(
-                  preferredSize: Size.fromHeight(
-                    MediaQuery.textScalerOf(context).scale(22),
-                  ),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-                      child: Text(
-                        '${albumLabel(rows)} · $_time',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: context.t.inkSoft,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-        body: rows.isEmpty
-            ? const SizedBox.shrink()
-            : _collage(context, rows, isMine, online, allOwn),
+        body: FloatingPage(
+          title: isMine ? 'You' : widget.senderName,
+          subtitle: '${albumLabel(rows)} · $_time',
+          row: _selecting ? _selectionBar(allOwn) : null,
+          child: rows.isEmpty
+              ? const SizedBox.shrink()
+              : _collage(context, rows, isMine, online, allOwn),
+        ),
       ),
     );
   }
@@ -287,33 +267,22 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
   String get _time =>
       DateFormat('HH:mm').format(widget.timestamp.toLocal());
 
-  PreferredSizeWidget _selectionBar(BuildContext context, bool allOwn) {
-    return PreferredSize(
-      preferredSize: const Size.fromHeight(56),
-      child: Material(
-        color: context.t.bg,
-        child: SafeArea(
-          bottom: false,
-          // E3: delete-only, so no Copy or Star slot.
-          child: SelectionBar(
-            count: _selected.length,
-            onExit: _exitSelection,
-            onDelete: () => _deleteSelected(
-              ref
-                      .read(
-                        albumRowsProvider(
-                          AlbumKey(widget.conversationId, widget.albumId),
-                        ),
-                      )
-                      .valueOrNull ??
-                  const <Message>[],
-              allOwn,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  // E3: delete-only, so no Copy or Star slot.
+  Widget _selectionBar(bool allOwn) => SelectionBar(
+    count: _selected.length,
+    onExit: _exitSelection,
+    onDelete: () => _deleteSelected(
+      ref
+              .read(
+                albumRowsProvider(
+                  AlbumKey(widget.conversationId, widget.albumId),
+                ),
+              )
+              .valueOrNull ??
+          const <Message>[],
+      allOwn,
+    ),
+  );
 
   Widget _collage(
     BuildContext context,
@@ -376,6 +345,7 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
           controller: _scroll,
           padding: EdgeInsets.zero,
           children: [
+            const TopRoom(),
             SizedBox(
               width: width,
               height: height,
@@ -475,7 +445,10 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Positioned.fill(child: content),
+          // Selecting: a tap picks the tile, it never downloads.
+          Positioned.fill(
+            child: IgnorePointer(ignoring: _selecting, child: content),
+          ),
           if (_selecting)
             Positioned.fill(
               child: IgnorePointer(
@@ -515,7 +488,7 @@ class _AlbumScreenState extends ConsumerState<AlbumScreen> {
               ),
             ),
             child: selected
-                ? Icon(Icons.check, size: 16, color: t.onAccent)
+                ? Icon(AppIcons.check, size: 16, color: t.onAccent)
                 : null,
           ),
         ),

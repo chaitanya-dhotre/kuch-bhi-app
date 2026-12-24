@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../core/crypto/kb_crypto.dart';
+import '../../core/theme/app_icons.dart';
+import '../../core/theme/app_type.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/widgets/settings_tile.dart';
 
@@ -36,7 +38,7 @@ class _SelfTestTileState extends State<SelfTestTile> {
 
   @override
   Widget build(BuildContext context) => SettingsTile(
-    icon: Icons.science_outlined,
+    icon: AppIcons.selfTest,
     title: 'Crypto self-test',
     onTap: _run,
     trailing: Flexible(
@@ -45,7 +47,7 @@ class _SelfTestTileState extends State<SelfTestTile> {
         child: Text(
           _result,
           textAlign: TextAlign.end,
-          style: TextStyle(fontSize: 15, color: context.t.inkSoft),
+          style: TextStyle(fontSize: AppType.subheadline, color: context.t.inkSoft),
         ),
       ),
     ),

@@ -6,10 +6,12 @@ import 'package:share_plus/share_plus.dart';
 
 import '../../../data/local/database/app_database.dart';
 import '../../../data/local/database/tables/media_blob_table.dart';
+import '../../../infrastructure/media/media_blob_store.dart' show localBlobFile;
 import '../../chat/providers/chat_provider.dart';
 
 /// Why a full-file load came back empty, as far as the blob row tells.
-enum MediaBlobStatus { other, expired, deadLink, cantDecrypt }
+/// [failedCheck]: the file isn't the one that was sent (the store's `verify`).
+enum MediaBlobStatus { other, expired, deadLink, cantDecrypt, failedCheck }
 
 /// D4: a read-only look at the blob row (no write, no pipeline call). The
 /// store never retries a `failed` blob, so these two get no Try again.
@@ -23,7 +25,8 @@ final mediaBlobStatusProvider = FutureProvider.autoDispose
       return switch (row!.errorClass) {
         'expired' => MediaBlobStatus.expired,
         'dead_link' => MediaBlobStatus.deadLink,
-        'decrypt' || 'verify' => MediaBlobStatus.cantDecrypt,
+        'decrypt' => MediaBlobStatus.cantDecrypt,
+        'verify' => MediaBlobStatus.failedCheck,
         _ => MediaBlobStatus.other,
       };
     });
@@ -36,10 +39,7 @@ final mediaFullLocalProvider = StreamProvider.autoDispose
           .read(appDatabaseProvider)
           .mediaBlobDao
           .watchById(r.blobId)
-          .map((row) {
-            final path = row?.state == BlobState.ready ? row!.localPath : null;
-            return path != null && File(path).existsSync() ? File(path) : null;
-          }),
+          .map(localBlobFile),
     );
 
 /// F1: save and share, behind one provider so tests never hit a plugin.

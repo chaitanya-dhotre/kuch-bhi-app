@@ -26,6 +26,9 @@ const kHistoryBackupOn = 'history_backup_on'; // 'false' = off; unset = on
 const kHistoryPausedSetting = 'history_backup_paused'; // "Later" was tapped
 const kHistoryPromptShown = 'history_prompt_shown';
 const kHistoryFirstUploadDone = 'history_first_upload_done'; // P6 reads it
+/// Set by a restore, cleared when the history sync has every chat's rows:
+/// [HistoryBackupService.collect] skips a key whose message isn't here yet.
+const kHistoryRowsDue = 'history_rows_due';
 const _kPinsAt = 'history_pins_at'; // newest contact_keys.updated_at queued
 const _kFloors = 'history_floors'; // {chat: scheme} queued
 const _kLegacy = 'history_legacy'; // ["chat|ver|fingerprint", …] queued
@@ -60,7 +63,11 @@ class BackupChunk {
 
 /// The server side of the backup, so tests can run without PocketBase.
 abstract class BackupServer {
-  Future<List<BackupChunk>> list(String userId);
+  /// [onProgress]: chunks downloaded so far, of how many.
+  Future<List<BackupChunk>> list(
+    String userId, {
+    void Function(int done, int total)? onProgress,
+  });
 
   /// A create whose id already exists is success (a retry after the create
   /// landed but before the slot was saved).
@@ -74,10 +81,25 @@ class PbBackupServer implements BackupServer {
   final PocketBaseClient _client;
   RecordService get _col => _client.pb.collection('history_backup');
 
+  static const _page = 20;
+
+  /// Page by page, as `getFullList` does it, so a restore can show how far
+  /// it is (chunks are up to ~200 KB each).
   @override
-  Future<List<BackupChunk>> list(String userId) async => [
-        for (final r in await _col.getFullList(
-            batch: 20, filter: 'user = "$userId"', sort: 'epoch,seq'))
+  Future<List<BackupChunk>> list(
+    String userId, {
+    void Function(int done, int total)? onProgress,
+  }) async {
+    final out = <BackupChunk>[];
+    for (var page = 1; ; page++) {
+      final res = await _col.getList(
+        page: page,
+        perPage: _page,
+        filter: 'user = "$userId"',
+        sort: 'epoch,seq',
+      );
+      for (final r in res.items) {
+        out.add(
           BackupChunk(
             id: r.id,
             user: userId,
@@ -85,7 +107,12 @@ class PbBackupServer implements BackupServer {
             seq: r.getIntValue('seq'),
             sealed: r.getStringValue('sealed'),
           ),
-      ];
+        );
+      }
+      onProgress?.call(out.length, res.totalItems);
+      if (res.items.length < _page) return out;
+    }
+  }
 
   @override
   Future<void> create(BackupChunk c) async {
@@ -238,6 +265,11 @@ class HistoryBackupService {
   Future<String?> _uid() => storage.getCurrentUserId();
   static String _slotName(String uid) => 'id3_backup_pub_$uid';
 
+  /// '1' = signed out here since the last restore, '0' = settled. A slot of
+  /// its own, not part of [BackupSlot]: an upload cut off by the sign-out
+  /// still writes that one late.
+  static String _owedName(String uid) => 'id3_restore_owed_$uid';
+
   Future<BackupSlot?> slot() async {
     final uid = await _uid();
     return uid == null
@@ -251,9 +283,50 @@ class HistoryBackupService {
   Future<bool> isOn() async =>
       await db.settingsDao.getSetting(kHistoryBackupOn) != 'false';
 
+  /// Whether new message keys go to the server at all: on, and not paused.
+  Future<bool> savesKeys() async => await isOn() && await slot() != null;
+
   /// True when backup is on but this phone has no backup public key: the
   /// prompt was put off, or never shown.
   Future<bool> needsKey() async => await isOn() && await slot() == null;
+
+  /// Before the sign-out wipe: the keys it deletes are only in the backup,
+  /// so after the next sign-in here the recovery key is asked for again.
+  Future<void> oweRestore() async {
+    final uid = await _uid();
+    if (uid == null || !await savesKeys()) return;
+    await storage.write(key: _owedName(uid), value: '1');
+  }
+
+  /// Nothing left to bring back: restored, or there is no backup to restore.
+  Future<void> settleRestore() async {
+    final uid = await _uid();
+    if (uid != null) await storage.write(key: _owedName(uid), value: '0');
+  }
+
+  /// True while this phone holds the backup key but not the older messages'
+  /// keys. Until then nothing may delete the chunks on the server.
+  Future<bool> restoreOwed() async {
+    final uid = await _uid();
+    if (uid == null || !await savesKeys()) return false;
+    final mark = await storage.read(key: _owedName(uid));
+    if (mark != null) return mark == '1';
+    // Signed back in on a build before the mark: my own messages up to some
+    // moment are all locked. After a restore older ones open.
+    const mine = "m.sender_id = ?1 AND m.scheme >= 2 AND "
+        'coalesce(m.disappear_after, 0) = 0 AND '
+        'm.is_deleted_for_everyone = 0 AND m.is_deleted_for_me = 0';
+    final row = await db.customSelect(
+      'SELECT max(m.created_at) AS locked, (SELECT min(m.created_at) FROM '
+      'messages_table m JOIN content_keys ck ON ck.message_id = '
+      'coalesce(m.record_id, m.server_id) WHERE $mine) AS open '
+      "FROM messages_table m WHERE $mine AND m.decrypt_reason = "
+      "'content_key_lost'",
+      variables: [Variable.withString(uid)],
+    ).getSingle();
+    final locked = row.read<int?>('locked'), open = row.read<int?>('open');
+    return locked != null && (open == null || open > locked);
+  }
 
   static String _newEpoch() {
     const a = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -276,7 +349,8 @@ class HistoryBackupService {
   /// starting a new epoch. The key itself is used only inside this call.
   /// With [deleteOld] the previous epoch is deleted once the new one is
   /// uploaded (a change with the current key, §7); [deleteOldNow] deletes
-  /// it at once (a change without it, before a reset key exists).
+  /// it at once (a change without it, before a reset key exists). While a
+  /// restore is owed neither does: it holds keys this phone doesn't have.
   Future<void> setRecoveryKey(
     String recoveryKey, {
     bool deleteOld = false,
@@ -289,7 +363,7 @@ class HistoryBackupService {
       key: 'id3_reset_pub_$uid',
       value: jsonEncode({'v': 1, 'pub': base64.encode(d.resetPublic)}),
     );
-    final old = await slot();
+    final old = await restoreOwed() ? null : await slot();
     await _saveSlot(uid, BackupSlot(d.xwingPublic, _newEpoch(), 0));
     await db.settingsDao.deleteSetting(kHistoryPausedSetting);
     await _requeueEverything();
@@ -333,14 +407,17 @@ class HistoryBackupService {
     await _collectLegacy();
   }
 
-  Future<int> _collectMessages() async {
-    final rows = await db.customSelect(
-      'SELECT ck.message_id AS id, ck.sealed AS sealed, '
-      'm.conversation_id AS chat FROM content_keys ck '
+  /// The keys (`ck`) that belong in the backup and aren't queued yet.
+  static const _notQueued =
       'JOIN messages_table m ON m.server_id = ck.message_id '
       'OR m.record_id = ck.message_id '
       'WHERE ck.backed_up = 0 AND m.server_id IS NOT NULL '
-      'AND coalesce(m.disappear_after, 0) = 0 LIMIT 200',
+      'AND coalesce(m.disappear_after, 0) = 0';
+
+  Future<int> _collectMessages() async {
+    final rows = await db.customSelect(
+      'SELECT ck.message_id AS id, ck.sealed AS sealed, '
+      'm.conversation_id AS chat FROM content_keys ck $_notQueued LIMIT 200',
     ).get();
     if (rows.isEmpty) return 0;
     await db.transaction(() async {
@@ -504,6 +581,7 @@ class HistoryBackupService {
       if (uid == null || s == null) return false;
       await collect();
       while (true) {
+        if (await _uid() != uid) return false; // signed out meanwhile
         final batch = await queue.oldest(kChunkEntries);
         if (batch.isEmpty) break;
         final entries = <Map<String, Object?>>[];
@@ -564,10 +642,13 @@ class HistoryBackupService {
 
   /// §6 compaction: everything this phone still holds under a new epoch,
   /// then the old epoch's chunks are deleted. Drops deleted messages' keys.
+  /// Waits for an owed restore, and for the history download after one, or
+  /// it would drop the keys only the server still has.
   Future<void> compact() async {
     final uid = await _uid();
     final s = await slot();
-    if (uid == null || s == null) return;
+    if (uid == null || s == null || await restoreOwed()) return;
+    if (await db.settingsDao.getSetting(kHistoryRowsDue) != null) return;
     await _saveSlot(uid, BackupSlot(s.pub, _newEpoch(), 0));
     await _requeueEverything();
     await _addOldEpoch(s.epoch);
@@ -591,13 +672,40 @@ class HistoryBackupService {
     _timer = null;
   }
 
-  /// Before sign-out: one last upload, given at most [limit]. Sign-out
-  /// continues whatever the result.
-  Future<void> lastUpload({Duration limit = const Duration(seconds: 5)}) async {
+  /// Whether signing out now would lose message keys that only this phone
+  /// has. False with backup off or paused: nothing is ever saved then.
+  Future<bool> hasUnsavedMessages() async {
+    if (!await savesKeys()) return false;
+    final fresh = await db.customSelect(
+      'SELECT 1 FROM content_keys ck $_notQueued LIMIT 1',
+    ).get();
+    if (fresh.isNotEmpty) return true;
+    // 'legacy': the chat keys that open messages from before the switch.
+    return (await queue.oldest(await queue.count())).any(
+      (e) => e.$2?['t'] == 'msg' || e.$2?['t'] == 'legacy',
+    );
+  }
+
+  /// Before sign-out: everything still waiting goes up, given at most
+  /// [limit]; no request when nothing waits. True when no message key would
+  /// be lost by the wipe.
+  Future<bool> lastUpload({Duration limit = const Duration(seconds: 8)}) async {
+    if (!await savesKeys()) return true;
     try {
-      await upload().timeout(limit);
+      await _uploadAll().timeout(limit);
     } catch (_) {
       debugPrint('[Backup] last upload cut off');
+    }
+    return !await hasUnsavedMessages();
+  }
+
+  Future<void> _uploadAll() async {
+    // A run that already collected misses whatever came after.
+    await _running;
+    while (true) {
+      await collect();
+      if (await queue.count() == 0 && (await _oldEpochs()).isEmpty) return;
+      if (!await upload()) return;
     }
   }
 
@@ -615,6 +723,7 @@ class HistoryBackupService {
     await db.settingsDao.setSetting(kHistoryBackupOn, 'false');
     await db.settingsDao.deleteSetting(_kOldEpochs);
     await queue.clear();
+    await settleRestore(); // the chunks are gone
     await onLegacyState?.call('backup_off');
   }
 
@@ -645,14 +754,44 @@ class HistoryBackupService {
   /// media keys, pins, floors and legacy keys, and keeps the public keys.
   /// Uploads continue in the epoch with the most chunks. Called after the
   /// key backup is open, so the vault wipe that comes with it has happened.
-  Future<HistoryRestoreReport> restore(String recoveryKey) async {
+  /// [onProgress] goes from 0 to 1: a third each for downloading the chunks,
+  /// opening them and saving what is in them. Uploads stand still meanwhile:
+  /// both write the next chunk number.
+  Future<HistoryRestoreReport> restore(
+    String recoveryKey, {
+    void Function(double fraction)? onProgress,
+  }) async {
+    while (_running != null) {
+      await _running;
+    }
+    final done = Completer<bool>();
+    _running = done.future;
+    try {
+      return await _restore(recoveryKey, onProgress);
+    } finally {
+      _running = null;
+      done.complete(false);
+    }
+  }
+
+  Future<HistoryRestoreReport> _restore(
+    String recoveryKey,
+    void Function(double fraction)? onProgress,
+  ) async {
+    void report(int step, int done, int total) =>
+        onProgress?.call((step + (total == 0 ? 1 : done / total)) / 3);
     final uid = await _uid();
     if (uid == null) throw StateError('no signed-in user');
     final d = _crypto.recoveryDerive(recoveryKey, uid);
     final byEpoch = <String, List<BackupChunk>>{};
-    for (final c in await server.list(uid)) {
+    final all = await server.list(
+      uid,
+      onProgress: (done, total) => report(0, done, total),
+    );
+    for (final c in all) {
       (byEpoch[c.epoch] ??= []).add(c);
     }
+    var tried = 0;
     final unopenable = <String, int>{};
     final entries = <Map<String, dynamic>>[];
     String? best;
@@ -674,6 +813,7 @@ class HistoryBackupService {
             entries.addAll((j['entries'] as List).cast<Map<String, dynamic>>());
           } catch (_) {}
         }
+        report(1, tried += part.length, all.length);
       }
       if (opened == 0) {
         unopenable[epoch] = chunks.length;
@@ -685,7 +825,11 @@ class HistoryBackupService {
         bestNext = next;
       }
     }
-    final written = await _apply(entries);
+    await db.settingsDao.setSetting(kHistoryRowsDue, '1');
+    final written = await _apply(
+      entries,
+      (done, total) => report(2, done, total),
+    );
     await storage.write(
       key: 'id3_reset_pub_$uid',
       value: jsonEncode({'v': 1, 'pub': base64.encode(d.resetPublic)}),
@@ -693,10 +837,15 @@ class HistoryBackupService {
     await _saveSlot(
         uid, BackupSlot(d.xwingPublic, best ?? _newEpoch(), bestNext));
     await db.settingsDao.deleteSetting(kHistoryPausedSetting);
+    await settleRestore();
+    onProgress?.call(1);
     return HistoryRestoreReport(messages: written, unopenable: unopenable);
   }
 
-  Future<int> _apply(List<Map<String, dynamic>> entries) async {
+  Future<int> _apply(
+    List<Map<String, dynamic>> entries,
+    void Function(int done, int total) onSaved,
+  ) async {
     final msgs = <String, Map<String, dynamic>>{};
     final pins = <String, Map<String, dynamic>>{};
     final floors = <String, Map<String, dynamic>>{};
@@ -728,7 +877,8 @@ class HistoryBackupService {
     }
 
     await db.transaction(() async {
-      for (final e in msgs.values) {
+      for (final (i, e) in msgs.values.indexed) {
+        if (i > 0 && i % 100 == 0) onSaved(i, msgs.length);
         final id = e['id'] as String;
         await keys.put(id, base64.decode(e['ck'] as String));
         for (final m in (e['media'] as List? ?? const [])
@@ -755,6 +905,15 @@ class HistoryBackupService {
         'DELETE FROM content_keys WHERE message_id IN (SELECT coalesce('
         'record_id, server_id) FROM messages_table WHERE '
         'is_deleted_for_everyone = 1 OR is_deleted_for_me = 1)',
+      );
+      // Rows this phone already has and gave up on (signed back in, D7): the
+      // envelope queue takes them again.
+      await db.customUpdate(
+        "UPDATE messages_table SET decrypt_state = 'pending', "
+        "decrypt_reason = NULL WHERE scheme >= 1 AND decrypt_state = "
+        "'key_missing' AND coalesce(record_id, server_id) IN "
+        '(SELECT message_id FROM content_keys)',
+        updates: {db.messagesTable},
       );
     });
 

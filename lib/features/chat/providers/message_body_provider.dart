@@ -156,7 +156,9 @@ final conversationLastMessageProvider =
           (t) => OrderingTerm(expression: t.rowId, mode: OrderingMode.desc),
         ])
         ..limit(1))
-      .watchSingleOrNull();
+      .watchSingleOrNull()
+      // Any new message anywhere sends it again: every row of Home redrew.
+      .distinct();
 });
 
 /// THE body read path (spec §5.1): cache hit → text; miss → joins the

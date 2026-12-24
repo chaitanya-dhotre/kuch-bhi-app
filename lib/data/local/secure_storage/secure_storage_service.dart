@@ -26,12 +26,17 @@ class SecureStorageService {
   static const _keyLocalPublicKey  = 'local_public_key';
   static const _keyPbAuthStore     = 'pb_auth_store';
   static const _prefixContactKey   = 'contact_key_';
-  /// Signal §3 slots (`id3_identity_<uid>`, `id3_reset_pub_<uid>`,
-  /// `id3_backup_pub_<uid>`): plain entries, not vault entries, so a
-  /// restore's clearAllConversationKeys never touches them. Sign-out keeps
-  /// them (D5); only account deletion ([deleteIdentitySlots]) removes them.
+  /// Signal §3 slots (`id3_identity_<uid>` and the rest of [id3Slots]):
+  /// plain entries, not vault entries, so a restore's
+  /// clearAllConversationKeys never touches them. Sign-out keeps them (D5);
+  /// only account deletion ([deleteIdentitySlots]) removes them.
   static const _prefixId3 = 'id3_';
-  static const id3Slots = ['id3_identity', 'id3_reset_pub', 'id3_backup_pub'];
+  static const id3Slots = [
+    'id3_identity',
+    'id3_reset_pub',
+    'id3_backup_pub',
+    'id3_restore_owed', // the history backup must be restored after sign-in
+  ];
 
   // ── K1/K2: key memory store + key vault (key-storage-speed spec) ─────
   //
@@ -241,7 +246,7 @@ class SecureStorageService {
     await _drainQueue();
     _resetMemory(keepKeyPair: true);
     final all = await _storage.readAll();
-    for (final key in all.keys) {
+    for (final key in all.keys.toList()) {
       // Keep every keypair slot (legacy + per-user scoped variants).
       if (key == _keyPrivateKey ||
           key.startsWith('${_keyPrivateKey}_') ||
@@ -252,6 +257,9 @@ class SecureStorageService {
       }
       await _storage.delete(key: key);
     }
+    // A seal during the deletes above may have read the old key back.
+    _memEpoch++;
+    _mem.remove(kDeviceKeySlot);
   }
 
   /// Drops THIS user's stored keypair (account-mismatch guard). Never

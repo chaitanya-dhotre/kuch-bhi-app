@@ -31,6 +31,14 @@ class OtherUserPresence {
 
   bool get showDot => isOnline || isInChat || isTyping;
 
+  OtherUserPresence get withoutTyping => !isTyping
+      ? this
+      : OtherUserPresence(
+          isOnline: isOnline,
+          isInChat: isInChat,
+          lastSeen: lastSeen,
+        );
+
   static String _fmt(DateTime dt) {
     final d = DateTime.now().difference(dt);
     if (d.inMinutes < 1)  return 'just now';
@@ -110,6 +118,11 @@ class PresenceService {
 
   Future<void> onTyping(String conversationId) async {
     final uid = await _uid(); if (uid == null) return;
+    // Read each time: a switch turned off counts from the next letter.
+    if (await db.settingsDao.getSetting(AppSettingsKeys.showTyping) ==
+        'false') {
+      return;
+    }
     final now = DateTime.now();
     // Patch on first keystroke, then RENEW every 4s while typing continues.
     // Recipients expire the indicator locally 6s after the last renewal, so
@@ -153,12 +166,7 @@ class PresenceService {
       if (p.isTyping) {
         typingExpiry = Timer(const Duration(seconds: 6), () {
           if (ctrl.isClosed || last == null) return;
-          ctrl.add(OtherUserPresence(
-            isOnline: last!.isOnline,
-            isTyping: false,
-            isInChat: last!.isInChat,
-            lastSeen: last!.lastSeen,
-          ));
+          ctrl.add(last!.withoutTyping);
         });
       }
     }

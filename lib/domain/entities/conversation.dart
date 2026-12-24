@@ -65,4 +65,17 @@ class Conversation {
       muteUntil: muteUntil ?? this.muteUntil,
     );
   }
+
+  Object get _all => (
+    (id, type, name, iconUrl, lastMessageAt, isPinned),
+    (unreadCount, otherUser, onlyAdminsCanMessage, memberCount, muteUntil),
+  );
+
+  /// By value, like `Message`.
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) || other is Conversation && other._all == _all;
+
+  @override
+  int get hashCode => _all.hashCode;
 }

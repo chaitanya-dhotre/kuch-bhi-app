@@ -49,3 +49,12 @@ app.*.map.json
 
 # Signal P2: the Rust crate's build output (build/native/ is covered by /build/).
 native/kb_signal/target/
+
+# Round 2 research refs: phone captures show private chats; files over ~2 MB stay local
+docs/design/round2-refs/phone/
+docs/design/round2-refs/mobbin/c/08-whatsapp-photo-2.png
+docs/design/round2-refs/mobbin/c/08-whatsapp-photo-3.png
+
+# Capybara 3D: the .blend is rebuilt by docs/design/mascot/3d/capy.js (3 MB)
+docs/design/mascot/3d/capy.blend
+docs/design/mascot/3d/*.blend1

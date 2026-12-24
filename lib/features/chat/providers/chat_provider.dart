@@ -4,12 +4,14 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/utils/media_utils.dart';
 import '../../../data/local/database/app_database.dart';
 import '../../../data/local/database/tables/media_blob_table.dart';
 import '../../../domain/entities/conversation.dart';
 import '../../../domain/entities/message.dart';
 import '../../../domain/entities/user.dart';
-import '../../../infrastructure/media/media_blob_store.dart' show mediaBlobId;
+import '../../../infrastructure/media/media_blob_store.dart'
+    show localBlobFile, mediaBlobId;
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart';
 import '../../../services/media_upload_service.dart';
@@ -80,8 +82,15 @@ final mediaFileProvider = FutureProvider.family<LocalMediaFile?, MediaRef>((
 
   // Only a just-sent message can be waiting on its media record (#18): for
   // an older one the 45s wait below can never end well, so skip it.
-  final sent = (await store.messages.getMessageByServerId(r.serverId))
-      ?.createdAt;
+  final msg = await store.messages.getMessageByServerId(r.serverId);
+  final sent = msg?.createdAt;
+  // C10: the server has purged it for sure, so only a copy already on the
+  // phone can load: no download, no wait, no retry.
+  if (msg != null &&
+      isPastRetention(msg.type, sent) &&
+      localBlobFile(await store.dao.byId(r.blobId)) == null) {
+    return null;
+  }
   final fresh = sent == null ||
       DateTime.now().difference(sent) < const Duration(minutes: 10);
 
@@ -122,11 +131,16 @@ final mediaFileProvider = FutureProvider.family<LocalMediaFile?, MediaRef>((
 
 // ── Messages (reactive Drift stream) ─────────────────────────────────────
 
+// Any write to a table sends its rows again; the same rows are dropped here
+// and below, or an open chat redraws several times while its page moves.
 final messagesProvider = StreamProvider.family<List<Message>, String>((
   ref,
   conversationId,
 ) {
-  return ref.watch(messageRepositoryProvider).watchMessages(conversationId);
+  return ref
+      .watch(messageRepositoryProvider)
+      .watchMessages(conversationId)
+      .distinct(listEquals);
 });
 
 /// How many rows in the conversation are hidden because their body cannot be
@@ -248,6 +262,42 @@ final pinnedMessagesProvider = StreamProvider.autoDispose
 
 // ── Reactions per message ─────────────────────────────────────────────────
 
+/// Reads [refresh] one message after another. Every bubble asks when it is
+/// built, so opening a chat sent a dozen requests at once, and scrolling one
+/// per message, in the frames that move the page.
+class ReactionReads {
+  ReactionReads(this.refresh);
+
+  final Future<void> Function(String serverId) refresh;
+  final _waiting = <String>{};
+  bool _running = false;
+
+  void add(String serverId) {
+    _waiting.add(serverId);
+    if (!_running) unawaited(_run());
+  }
+
+  /// Its bubble is gone; nobody needs the answer.
+  void remove(String serverId) => _waiting.remove(serverId);
+
+  Future<void> _run() async {
+    _running = true;
+    try {
+      while (_waiting.isNotEmpty) {
+        final next = _waiting.first;
+        _waiting.remove(next);
+        await refresh(next);
+      }
+    } finally {
+      _running = false;
+    }
+  }
+}
+
+final _reactionReadsProvider = Provider<ReactionReads>(
+  (ref) => ReactionReads(ref.watch(messageRepositoryProvider).refreshReactions),
+);
+
 /// Reactive reactions provider — re-fetches whenever the repository
 /// broadcasts a change for this specific message.
 final reactionsProvider = StreamProvider.autoDispose
@@ -257,7 +307,8 @@ final reactionsProvider = StreamProvider.autoDispose
       // Offline-first: the local store is what shows. A server read (now,
       // and on every live change for THIS message) lands in it and
       // re-emits from there; offline the read changes nothing.
-      unawaited(repo.refreshReactions(serverId));
+      final reads = ref.read(_reactionReadsProvider)..add(serverId);
+      ref.onDispose(() => reads.remove(serverId));
       final sub = repo.reactionsChanges
           .where((id) => id == serverId)
           .listen((_) => repo.refreshReactions(serverId));
@@ -287,11 +338,23 @@ final currentUserIdProvider = FutureProvider<String>((ref) async {
 
 // ── Group members ─────────────────────────────────────────────────────────
 
+/// A person's name as this phone knows it; null when it doesn't.
+final userNameProvider = FutureProvider.autoDispose.family<String?, String>((
+  ref,
+  userId,
+) async {
+  if (userId.isEmpty) return null;
+  final user = await ref.read(appDatabaseProvider).usersDao.getUserById(userId);
+  final name = user?.displayName.trim();
+  return name == null || name.isEmpty ? null : name;
+});
+
 final groupMembersProvider = StreamProvider.autoDispose
     .family<List<User>, String>((ref, conversationId) {
       return ref
           .watch(messageRepositoryProvider)
-          .watchGroupMembers(conversationId);
+          .watchGroupMembers(conversationId)
+          .distinct(listEquals);
     });
 
 // ── Conversation stream ────────────────────────────────────────────────────
@@ -300,7 +363,8 @@ final conversationStreamProvider = StreamProvider.autoDispose
     .family<Conversation?, String>((ref, conversationId) {
       return ref
           .watch(messageRepositoryProvider)
-          .watchConversation(conversationId);
+          .watchConversation(conversationId)
+          .distinct();
     });
 
 // ── Group-key readiness ──────────────────────────────────────────────────

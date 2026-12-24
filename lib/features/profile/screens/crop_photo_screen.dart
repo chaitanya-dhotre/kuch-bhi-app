@@ -8,7 +8,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
+import '../../../core/theme/page_motion.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_toast.dart';
@@ -34,7 +35,7 @@ Future<File?> pickCroppedPhoto(
       if (!context.mounted) return null;
       // F5: move and scale before the photo is used; null = cancelled.
       return await Navigator.of(context).push<File>(
-        MaterialPageRoute(
+        KbPageRoute(
           builder: (_) => CropPhotoScreen(file: File(picked.path)),
         ),
       );
@@ -198,42 +199,43 @@ class _CropPhotoScreenState extends State<CropPhotoScreen> {
       canPop: !_busy,
       child: Scaffold(
         backgroundColor: t.bg,
-        appBar: pageAppBar(context, 'Move and scale'),
-        body: SafeArea(
-          top: false,
-          child: Column(
-            children: [
-              Expanded(
-                child: Center(
-                  child: image == null
-                      ? const SizedBox.shrink()
-                      : _viewportFor(context, image),
+        body: FloatingPage(
+          title: 'Move and scale',
+          child: SafeArea(
+            child: Column(
+              children: [
+                Expanded(
+                  child: Center(
+                    child: image == null
+                        ? const SizedBox.shrink()
+                        : _viewportFor(context, image),
+                  ),
                 ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: AppButton(
-                        variant: AppButtonVariant.text,
-                        onPressed:
-                            _busy ? null : () => Navigator.of(context).pop(),
-                        child: const Text('Cancel'),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: AppButton(
+                          variant: AppButtonVariant.text,
+                          onPressed:
+                              _busy ? null : () => Navigator.of(context).pop(),
+                          child: const Text('Cancel'),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: AppButton(
-                        onPressed: image == null || _busy ? null : _use,
-                        busy: _busy,
-                        child: const Text('Use photo'),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: AppButton(
+                          onPressed: image == null || _busy ? null : _use,
+                          busy: _busy,
+                          child: const Text('Use photo'),
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

@@ -1,3 +1,6 @@
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
+import '../../../core/widgets/first_line_icon.dart';
 import '../../../services/signal_providers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,7 +9,7 @@ import '../../../core/router/app_router.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_toast.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../data/local/database/app_database.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../providers/auth_provider.dart';
@@ -150,119 +153,125 @@ class _DeleteAccountScreenState extends ConsumerState<DeleteAccountScreen> {
     final canDelete = online && !_busy && _password.text.isNotEmpty;
     final body = authBodyStyle(context);
     final small =
-        TextStyle(fontSize: 13, height: 18 / 13, color: t.inkSoft);
+        TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft);
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: pageAppBar(context, 'Delete account'),
-      body: FutureBuilder<int>(
-        future: _soleAdmins,
-        // Local and fast: the page draws once it is known, so the admin
-        // line never pushes the field down after first paint.
-        builder: (context, snap) => !snap.hasData
-            ? const SizedBox.shrink()
-            : ListView(
-                padding: const EdgeInsets.fromLTRB(
-                    kAuthGutter, 8, kAuthGutter, 32),
-                children: [
-                  for (final line in kDeleteAccountLines)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('•  ', style: body),
-                          Expanded(child: Text(line, style: body)),
-                        ],
+      body: FloatingPage(
+        title: 'Delete account',
+        child: FutureBuilder<int>(
+          future: _soleAdmins,
+          // Local and fast: the page draws once it is known, so the admin
+          // line never pushes the field down after first paint.
+          builder: (context, snap) => !snap.hasData
+              ? const SizedBox.shrink()
+              : ListView(
+                  padding: const EdgeInsets.fromLTRB(
+                      kAuthGutter, 8, kAuthGutter, 32),
+                  children: [
+                    const TopRoom(),
+                    for (final line in kDeleteAccountLines)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('•  ', style: body),
+                            Expanded(child: Text(line, style: body)),
+                          ],
+                        ),
                       ),
-                    ),
-                  if (snap.data! > 0)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(
-                        soleAdminLine(snap.data!),
-                        key: const ValueKey('delete-admin-line'),
-                        style: body.copyWith(
-                            color: t.ink, fontWeight: FontWeight.w600),
+                    if (snap.data! > 0)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          soleAdminLine(snap.data!),
+                          key: const ValueKey('delete-admin-line'),
+                          style: body.copyWith(
+                              color: t.ink, fontWeight: FontWeight.w600),
+                        ),
                       ),
-                    ),
-                  const SizedBox(height: 24),
-                  AuthTextField(
-                    controller: _password,
-                    label: 'Password',
-                    obscureText: _obscured,
-                    readOnly: _busy,
-                    textInputAction: TextInputAction.done,
-                    autofillHints: const [AutofillHints.password],
-                    suffixIcon: PasswordToggle(
-                      obscured: _obscured,
-                      onPressed: () =>
-                          setState(() => _obscured = !_obscured),
-                    ),
-                    onChanged: (_) {
-                      if (_error != null) setState(() => _error = null);
-                    },
-                    onEditingComplete: canDelete
-                        ? () => _run(password: _password.text)
-                        : null,
-                  ),
-                  // A4: the error's fixed slot (two lines kept).
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 44),
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: _error == null
-                          ? null
-                          : Semantics(
-                              liveRegion: true,
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Icon(Icons.error_outline,
-                                      size: 16, color: t.error),
-                                  const SizedBox(width: 6),
-                                  Expanded(
-                                    child: Text(_error!,
-                                        key: const ValueKey('delete-error'),
-                                        style: small.copyWith(color: t.ink)),
-                                  ),
-                                ],
-                              ),
-                            ),
-                    ),
-                  ),
-                  OfflineDim(
-                    online: online,
-                    child: AppButton(
-                      key: const ValueKey('delete-account-button'),
-                      variant: AppButtonVariant.danger,
-                      expanded: true,
-                      busy: _busy,
-                      onPressed: canDelete
+                    const SizedBox(height: 24),
+                    AuthTextField(
+                      controller: _password,
+                      label: 'Password',
+                      obscureText: _obscured,
+                      readOnly: _busy,
+                      textInputAction: TextInputAction.done,
+                      autofillHints: const [AutofillHints.password],
+                      suffixIcon: PasswordToggle(
+                        obscured: _obscured,
+                        onPressed: () =>
+                            setState(() => _obscured = !_obscured),
+                      ),
+                      onChanged: (_) {
+                        if (_error != null) setState(() => _error = null);
+                      },
+                      onEditingComplete: canDelete
                           ? () => _run(password: _password.text)
                           : null,
-                      child: const Text('Delete account'),
                     ),
-                  ),
-                  // A2: offline swaps the Google line in the same slot.
-                  SizedBox(
-                    height: 48,
-                    child: Center(
-                      child: online
-                          ? AppButton(
-                              key: const ValueKey('delete-with-google'),
-                              variant: AppButtonVariant.text,
-                              onPressed: _busy ? null : _withGoogle,
-                              child: const Text(
-                                  'Signed up with Google? Confirm with Google',
-                                  textAlign: TextAlign.center),
-                            )
-                          : Text(kDeleteOffline,
-                              key: const ValueKey('delete-offline'),
-                              style: small),
+                    // A4: the error's fixed slot (two lines kept).
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 44),
+                      child: Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: _error == null
+                            ? null
+                            : Semantics(
+                                liveRegion: true,
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    FirstLineIcon(
+                                      lineHeight: 18,
+                                      child: Icon(AppIcons.error,
+                                          size: 16, color: t.error),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(_error!,
+                                          key: const ValueKey('delete-error'),
+                                          style: small.copyWith(color: t.ink)),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                      ),
                     ),
-                  ),
-                ],
-              ),
+                    OfflineDim(
+                      online: online,
+                      child: AppButton(
+                        key: const ValueKey('delete-account-button'),
+                        variant: AppButtonVariant.danger,
+                        expanded: true,
+                        busy: _busy,
+                        onPressed: canDelete
+                            ? () => _run(password: _password.text)
+                            : null,
+                        child: const Text('Delete account'),
+                      ),
+                    ),
+                    // A2: offline swaps the Google line in the same slot.
+                    SizedBox(
+                      height: 48,
+                      child: Center(
+                        child: online
+                            ? AppButton(
+                                key: const ValueKey('delete-with-google'),
+                                variant: AppButtonVariant.text,
+                                onPressed: _busy ? null : _withGoogle,
+                                child: const Text(
+                                    'Signed up with Google? Confirm with Google',
+                                    textAlign: TextAlign.center),
+                              )
+                            : Text(kDeleteOffline,
+                                key: const ValueKey('delete-offline'),
+                                style: small),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
       ),
     );
   }

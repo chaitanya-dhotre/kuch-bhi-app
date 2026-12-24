@@ -6,10 +6,10 @@ import 'package:go_router/go_router.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_logo_tile.dart';
 import '../../../core/widgets/busy_spinner.dart';
-import '../../mascot/capy.dart';
 import '../providers/auth_provider.dart';
 
 class SplashScreen extends ConsumerStatefulWidget {
@@ -65,36 +65,19 @@ class _SplashScreenState extends ConsumerState<SplashScreen> {
     });
 
     final t = context.t;
-    // E4 (mascot spec §G4): a slow start turns the logo into the guarding
-    // capybara in the same box, only if the file is already loaded (P3).
-    final capy = _slow && CapyLoader.ready != null;
     return Scaffold(
       backgroundColor: t.bg,
       body: Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            SizedBox.square(
-              dimension: 88,
-              child: AnimatedSwitcher(
-                duration: motionOf(context, WarmPopTokens.motionFast),
-                child: capy
-                    ? const Capy(
-                        view: CapyView.front,
-                        size: 88,
-                        pose: CapyPose.guard,
-                        mood: CapyMood.focused,
-                        animated: true,
-                      )
-                    : const AppLogoTile(),
-              ),
-            ),
+            const AppLogoTile(),
             const SizedBox(height: 16),
             Text(
               AppConstants.appName,
               style: TextStyle(
-                fontSize: 24,
-                height: 30 / 24,
+                fontSize: AppType.title1,
+                height: 34 / AppType.title1,
                 fontWeight: FontWeight.w700,
                 color: t.ink,
               ),

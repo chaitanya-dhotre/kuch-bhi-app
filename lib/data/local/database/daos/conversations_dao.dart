@@ -18,8 +18,11 @@ class ConversationsDao extends DatabaseAccessor<AppDatabase>
             ..orderBy([
               (t) => OrderingTerm(
                   expression: t.isPinned, mode: OrderingMode.desc),
+              // C13a: a new chat has no message yet; being made is its first
+              // activity (NULLs sort last).
               (t) => OrderingTerm(
-                  expression: t.lastMessageAt, mode: OrderingMode.desc),
+                  expression: coalesce([t.lastMessageAt, t.createdAt]),
+                  mode: OrderingMode.desc),
             ]))
           .watch();
 

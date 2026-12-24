@@ -1,18 +1,21 @@
 import 'dart:math' as math;
-import 'dart:ui' show FrameTiming, ImageFilter, lerpDouble;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
+import 'package:flutter/rendering.dart';
 
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/menu_card.dart';
+import 'message_body_text.dart' show SelectableMessage;
 
 /// W8 / D-5: a long-pressed message over a blurred chat. The copy of the
 /// bubble lifts in place (1.0 → 1.03), the emoji bar sits above it and the
-/// action list below, both on the bubble's side. Not enough room: the
-/// bubble slides to fit. Opens in [WarmPopTokens.motionEnter], every part
-/// together (one gesture, no stagger: this opens many times a day); closes
-/// together in [WarmPopTokens.motionFast] and the copy settles back.
+/// action list below, both growing out of the corner nearest the bubble. Not
+/// enough room: the bubble slides to fit. Every part runs on one spring
+/// ([PopSprings]): one gesture, no stagger, this opens many times a day.
+///
+/// Behind it is a picture of the chat, blurred once (wave 6): blurring the
+/// live chat on every frame missed up to 33 frames on the M52.
 ///
 /// Completes once the overlay is fully gone, so the caller can show the
 /// real bubble again without a frame where both are drawn.
@@ -20,22 +23,31 @@ Future<void> showFocusedMessage({
   required BuildContext context,
   required WidgetBuilder builder,
 }) {
-  final route = _FocusedRoute(builder: builder);
+  final route = _FocusedRoute(
+    builder: builder,
+    below: ModalRoute.of(context),
+    still: MediaQuery.disableAnimationsOf(context),
+  );
   Navigator.of(context, rootNavigator: true).push(route);
   return route.completed;
 }
 
-/// Null until the first open of this launch is measured (W8 §5).
-bool? _blurOk;
-
-/// Tests reset the per-launch blur measure.
-@visibleForTesting
-void debugResetFocusBlur([bool? ok]) => _blurOk = ok;
-
 class _FocusedRoute extends PopupRoute<void> {
-  _FocusedRoute({required this.builder});
+  _FocusedRoute({
+    required this.builder,
+    required this.below,
+    required this.still,
+  });
 
   final WidgetBuilder builder;
+
+  /// The page the message is on.
+  final ModalRoute<dynamic>? below;
+  final bool still;
+
+  @override
+  AnimationController createAnimationController() =>
+      PopSprings(vsync: navigator!, still: still);
 
   @override
   Color? get barrierColor => null;
@@ -46,11 +58,9 @@ class _FocusedRoute extends PopupRoute<void> {
   @override
   String? get barrierLabel => null;
 
+  /// The spring sets its own time.
   @override
-  Duration get transitionDuration => WarmPopTokens.motionEnter;
-
-  @override
-  Duration get reverseTransitionDuration => WarmPopTokens.motionFast;
+  Duration get transitionDuration => WarmPopTokens.motionFast;
 
   @override
   Widget buildPage(
@@ -62,9 +72,42 @@ class _FocusedRoute extends PopupRoute<void> {
       Material(type: MaterialType.transparency, child: builder(context));
 }
 
+/// [page] as it is on the screen, blurred, from a picture at half a pixel per
+/// dp. All of it runs on the graphics chip.
+ui.Image? _blurredPicture(RenderObject? page) {
+  if (page is! RenderRepaintBoundary || !page.attached || !page.hasSize) {
+    return null;
+  }
+  try {
+    final small = page.toImageSync(pixelRatio: .5);
+    final size = Size(small.width.toDouble(), small.height.toDouble());
+    final recorder = ui.PictureRecorder();
+    Canvas(recorder)
+      ..saveLayer(
+        Offset.zero & size,
+        Paint()
+          ..imageFilter = ui.ImageFilter.blur(
+            sigmaX: 6,
+            sigmaY: 6,
+            tileMode: TileMode.clamp,
+          ),
+      )
+      ..drawImage(small, Offset.zero, Paint())
+      ..restore();
+    final picture = recorder.endRecording();
+    final blurred = picture.toImageSync(small.width, small.height);
+    picture.dispose();
+    small.dispose();
+    return blurred;
+  } catch (_) {
+    return null; // only darker, then
+  }
+}
+
 /// The overlay's content. [anchor] is the bubble's rect on screen and
 /// [bubble] its copy; without them (tests, no bubble on screen) the bar and
-/// list sit centred.
+/// list sit centred. [rows] gets a function that turns the copy into text
+/// that can be selected.
 class FocusedMessageLayout extends StatefulWidget {
   const FocusedMessageLayout({
     super.key,
@@ -80,69 +123,82 @@ class FocusedMessageLayout extends StatefulWidget {
   final Rect? anchor;
   final Widget? bubble;
   final Widget bar;
-  final List<Widget> rows;
+  final List<Widget> Function(VoidCallback? selectText) rows;
   final Key? menuKey;
 
   @override
   State<FocusedMessageLayout> createState() => _FocusedMessageLayoutState();
 }
 
-class _FocusedMessageLayoutState extends State<FocusedMessageLayout> {
-  late final bool _blur = _blurOk ?? true;
-  int _slowFrames = 0;
-  int _frames = 0;
-  bool _measuring = false;
+class _FocusedMessageLayoutState extends State<FocusedMessageLayout>
+    with SingleTickerProviderStateMixin {
+  ui.Image? _behind;
+  bool _asked = false;
+
+  /// "Select text": the bar and the list go, the message stays.
+  bool _selecting = false;
+  final _text = GlobalKey<SelectionAreaState>();
+
+  /// Out of the way (past any overshoot) until the bar and the list leave.
+  late final _tools = PopSprings(vsync: this)..value = 2;
 
   @override
-  void initState() {
-    super.initState();
-    // W8 §5: measure the blur once per launch, on the first open.
-    if (_blurOk == null) {
-      _measuring = true;
-      SchedulerBinding.instance.addTimingsCallback(_onTimings);
-    }
-  }
-
-  void _onTimings(List<FrameTiming> timings) {
-    for (final t in timings) {
-      // The first frame builds the route (no blur cost yet); skip it.
-      if (_frames++ == 0) continue;
-      if (t.rasterDuration.inMicroseconds > 16000) _slowFrames++;
-    }
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tools.still = MediaQuery.disableAnimationsOf(context);
+    if (_asked) return;
+    _asked = true;
+    final route = ModalRoute.of(context);
+    if (route is! _FocusedRoute) return;
+    // After the frame that hides the real bubble, or it would be in the
+    // picture as well.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final page = route.below?.subtreeContext?.findRenderObject();
+      final picture = _blurredPicture(page);
+      if (picture != null) setState(() => _behind = picture);
+    });
   }
 
   @override
   void dispose() {
-    if (_measuring) {
-      SchedulerBinding.instance.removeTimingsCallback(_onTimings);
-      // shortcut: two slow raster frames = dim only for the rest of the
-      // launch; a per-device setting if the Redmi check needs one.
-      _blurOk = _slowFrames < 2;
-      debugPrint(
-        '[FocusBlur] frames=$_frames slow=$_slowFrames blur=$_blurOk',
-      );
-    }
+    _behind?.dispose();
+    _tools.dispose();
     super.dispose();
+  }
+
+  Future<void> _selectText() async {
+    setState(() => _selecting = true);
+    _tools
+      ..value = 1
+      ..reverse();
+    // The text reports itself to the area after the frame it is first in.
+    for (var i = 0; i < 2; i++) {
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    if (!mounted) return;
+    _text.currentState?.selectableRegion.selectAll(
+      SelectionChangedCause.toolbar, // with handles and Copy
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final route = ModalRoute.of(context)!;
-    final animation = route.animation!;
+    final animation = ModalRoute.of(context)!.animation!;
     final reduce = MediaQuery.disableAnimationsOf(context);
-    final enter = CurvedAnimation(
-      parent: animation,
-      curve: WarmPopTokens.curveEnter,
-      // Flipped: the exit accelerates away in real time (L3).
-      reverseCurve: WarmPopTokens.curveExit.flipped,
-    );
     final dark = Theme.of(context).brightness == Brightness.dark;
     final screen = MediaQuery.sizeOf(context);
     final anchor = widget.bubble == null ? null : widget.anchor;
     final mine = widget.isMine;
+    // The bar and the list: with the whole menu, and away on their own.
+    final tools = AnimationMin<double>(animation, _tools);
+    final seen = animation.drive(
+      Animatable.fromCallback((v) => v.clamp(0.0, 1.0)),
+    );
 
     void close() => Navigator.of(context).maybePop();
 
+    final behind = _behind;
     final backdrop = GestureDetector(
       key: const Key('focused-message-backdrop'),
       behavior: HitTestBehavior.opaque,
@@ -151,42 +207,59 @@ class _FocusedMessageLayoutState extends State<FocusedMessageLayout> {
       onVerticalDragEnd: (d) {
         if ((d.primaryVelocity ?? 0) > 200) close();
       },
-      child: AnimatedBuilder(
-        animation: enter,
-        builder: (context, _) {
-          final v = enter.value;
-          // Dim only (the fallback) is darker so the bubble still stands out.
-          final dimAlpha = _blur ? (dark ? 0.4 : 0.2) : (dark ? 0.6 : 0.45);
-          final dim = ColoredBox(
-            color: Colors.black.withValues(alpha: dimAlpha * v),
-            child: const SizedBox.expand(),
-          );
-          if (!_blur || v == 0) return dim;
-          return BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 12 * v, sigmaY: 12 * v),
-            child: dim,
-          );
-        },
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (behind != null)
+            RawImage(
+              image: behind,
+              fit: BoxFit.fill,
+              opacity: seen,
+              filterQuality: FilterQuality.low,
+            ),
+          // Without the picture, darker, so the bubble still stands out.
+          AnimatedBuilder(
+            animation: seen,
+            builder: (_, _) => ColoredBox(
+              color: Colors.black.withValues(
+                alpha:
+                    seen.value *
+                    (behind != null
+                        ? (dark ? 0.4 : 0.22)
+                        : (dark ? 0.6 : 0.45)),
+              ),
+            ),
+          ),
+        ],
       ),
     );
 
     Widget? bubble;
     if (anchor != null) {
-      final h = math.min(anchor.height, screen.height * 0.4);
-      Widget copy = SizedBox(
-        width: anchor.width,
-        height: h,
-        child: ClipRect(
+      final room = screen.height - MediaQuery.paddingOf(context).vertical - 24;
+      final h = math.min(
+        anchor.height,
+        _selecting ? room : screen.height * 0.4,
+      );
+      Widget copy = widget.bubble!;
+      if (_selecting) {
+        copy = SelectableMessage(
+          area: _text,
+          child: SingleChildScrollView(child: copy),
+        );
+      } else {
+        copy = ClipRect(
           child: OverflowBox(
             alignment: Alignment.topCenter,
             minHeight: 0,
             maxHeight: double.infinity,
-            child: widget.bubble,
+            child: copy,
           ),
-        ),
-      );
+        );
+      }
+      copy = SizedBox(width: anchor.width, height: h, child: copy);
       // Taller than 40 % of the screen: cut there with a fade.
-      if (anchor.height > h) {
+      if (anchor.height > h && !_selecting) {
         copy = ShaderMask(
           blendMode: BlendMode.dstIn,
           shaderCallback: (r) => LinearGradient(
@@ -199,13 +272,15 @@ class _FocusedMessageLayoutState extends State<FocusedMessageLayout> {
         );
       }
       bubble = IgnorePointer(
+        ignoring: !_selecting,
         child: ExcludeSemantics(
+          excluding: !_selecting,
           child: reduce
               ? copy
               : AnimatedBuilder(
-                  animation: enter,
+                  animation: animation,
                   builder: (context, child) => Transform.scale(
-                    scale: 1 + 0.03 * enter.value,
+                    scale: 1 + 0.03 * animation.value,
                     alignment: mine
                         ? Alignment.centerRight
                         : Alignment.centerLeft,
@@ -217,25 +292,6 @@ class _FocusedMessageLayoutState extends State<FocusedMessageLayout> {
       );
     }
 
-    final bar = FadeTransition(
-      opacity: enter,
-      child: reduce
-          ? widget.bar
-          : ScaleTransition(
-              scale: enter.drive(Tween(begin: 0.9, end: 1.0)),
-              // Grows out of the bubble below it.
-              alignment: mine ? Alignment.bottomRight : Alignment.bottomLeft,
-              child: widget.bar,
-            ),
-    );
-
-    final menu = MenuCard(
-      cardKey: widget.menuKey,
-      animation: animation,
-      origin: mine ? Alignment.topRight : Alignment.topLeft,
-      children: widget.rows,
-    );
-
     return Stack(
       children: [
         Positioned.fill(child: backdrop),
@@ -246,12 +302,44 @@ class _FocusedMessageLayoutState extends State<FocusedMessageLayout> {
               isMine: mine,
               padding: MediaQuery.paddingOf(context),
               // Reduced motion: no slide, the bubble is already in place.
-              slide: reduce ? const AlwaysStoppedAnimation(1.0) : enter,
+              slide: reduce ? const AlwaysStoppedAnimation(1.0) : animation,
             ),
             children: [
               if (bubble != null) LayoutId(id: _Part.bubble, child: bubble),
-              LayoutId(id: _Part.bar, child: bar),
-              LayoutId(id: _Part.menu, child: menu),
+              LayoutId(
+                id: _Part.bar,
+                child: IgnorePointer(
+                  ignoring: _selecting,
+                  child: ExcludeSemantics(
+                    excluding: _selecting,
+                    child: PopIn(
+                      animation: tools,
+                      // Grows out of the bubble below it.
+                      origin: mine
+                          ? Alignment.bottomRight
+                          : Alignment.bottomLeft,
+                      child: widget.bar,
+                    ),
+                  ),
+                ),
+              ),
+              LayoutId(
+                id: _Part.menu,
+                child: IgnorePointer(
+                  ignoring: _selecting,
+                  child: ExcludeSemantics(
+                    excluding: _selecting,
+                    child: MenuCard(
+                      cardKey: widget.menuKey,
+                      animation: tools,
+                      origin: mine ? Alignment.topRight : Alignment.topLeft,
+                      children: widget.rows(
+                        anchor == null ? null : _selectText,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -306,8 +394,13 @@ class _FocusDelegate extends MultiChildLayoutDelegate {
     final from = anchor?.top ?? (size.height - stack) / 2 + bar.height + _gap;
     final lo = top + bar.height + _gap;
     final hi = bottom - menu.height - _gap - bubbleH;
-    final to = hi < lo ? lo : from.clamp(lo, hi);
-    final bubbleTop = lerpDouble(from, to, slide.value)!;
+    // Text being selected may take the bar's room too, but never leaves the
+    // screen.
+    final to = math.min(
+      hi < lo ? lo : from.clamp(lo, hi),
+      math.max(top, bottom - bubbleH),
+    );
+    final bubbleTop = ui.lerpDouble(from, to, slide.value)!;
 
     double side(double w) {
       final x = isMine

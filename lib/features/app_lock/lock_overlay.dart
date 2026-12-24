@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/theme/app_icons.dart';
+import '../../core/theme/app_type.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/utils/recovery_key.dart';
 import '../../core/widgets/app_button.dart';
@@ -14,7 +16,6 @@ import '../../core/widgets/app_toast.dart';
 import '../../core/widgets/status_banner.dart';
 import '../../features/auth/widgets/auth_ui.dart';
 import '../../features/mascot/capy.dart';
-import '../../features/mascot/capy_spots.dart';
 import '../../infrastructure/offline/connectivity_signal.dart';
 import '../../services/encryption_service.dart';
 import 'app_lock_controller.dart';
@@ -275,41 +276,22 @@ class _LockOverlayState extends ConsumerState<LockOverlay>
     return Material(
       color: t.bg,
       child: Overlay.wrap(
-        child: SafeArea(
-          child: LayoutBuilder(
-            builder: (context, constraints) => SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(24, 24, 24, 24),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  minHeight: constraints.maxHeight - 48,
-                ),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 360),
-                    child: switch (_step) {
-                      _LockStep.unlock => _unlockContent(state),
-                      _LockStep.forgot => _forgotContent(),
-                      _LockStep.create => PinCreationFlow(
-                        changeOnly: true,
-                        onSaved: (pin, _) async {
-                          await ref
-                              .read(appLockProvider.notifier)
-                              .resetPin(pin);
-                          await ref
-                              .read(appLockProvider.notifier)
-                              .unlockWithPin(pin);
-                          if (mounted) {
-                            showToast(context, 'New PIN set.');
-                            _showUnlock();
-                          }
-                        },
-                      ),
-                    },
-                  ),
-                ),
-              ),
+        child: PinPage(
+          child: switch (_step) {
+            _LockStep.unlock => _unlockContent(state),
+            _LockStep.forgot => _forgotContent(),
+            _LockStep.create => PinCreationFlow(
+              changeOnly: true,
+              onSaved: (pin, _) async {
+                await ref.read(appLockProvider.notifier).resetPin(pin);
+                await ref.read(appLockProvider.notifier).unlockWithPin(pin);
+                if (mounted) {
+                  showToast(context, 'New PIN set.');
+                  _showUnlock();
+                }
+              },
             ),
-          ),
+          },
         ),
       ),
     );
@@ -318,36 +300,26 @@ class _LockOverlayState extends ConsumerState<LockOverlay>
   Widget _unlockContent(AppLockState state) {
     final controller = ref.read(appLockProvider.notifier);
     final message = controller.messageFor();
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Capy(
-          view: CapyView.front,
-          size: 72,
-          pose: CapyPose.guard,
-          animated: true,
-          mood: _wrongPin || controller.isWaiting()
-              ? CapyMood.worried
-              : CapyMood.focused,
-          lookX: pinLookX(_pinDigits),
-        ),
-        const SizedBox(height: 20),
-        PinPad(
-          title: 'Enter your PIN',
-          onChanged: (pin) => setState(() => _pinDigits = pin.length),
-          message: message,
-          enabled: !controller.isWaiting(),
-          showFingerprint: state.config?.bio == true && _biometricAvailable,
-          onFingerprint: () =>
-              ref.read(appLockProvider.notifier).authenticateWithBiometrics(),
-          onCompleted: _unlock,
-        ),
-        AppButton(
-          variant: AppButtonVariant.text,
-          onPressed: _openForgot,
-          child: const Text('Forgot PIN?'),
-        ),
-      ],
+    return PinPad(
+      leading: Capy(
+        CapyAct.lock,
+        size: 72,
+        dots: _pinDigits,
+        worried: _wrongPin || controller.isWaiting(),
+      ),
+      title: 'Enter your PIN',
+      onChanged: (pin) => setState(() => _pinDigits = pin.length),
+      message: message,
+      enabled: !controller.isWaiting(),
+      showFingerprint: state.config?.bio == true && _biometricAvailable,
+      onFingerprint: () =>
+          ref.read(appLockProvider.notifier).authenticateWithBiometrics(),
+      onCompleted: _unlock,
+      footer: AppButton(
+        variant: AppButtonVariant.text,
+        onPressed: _openForgot,
+        child: const Text('Forgot PIN?'),
+      ),
     );
   }
 
@@ -363,14 +335,15 @@ class _LockOverlayState extends ConsumerState<LockOverlay>
             tooltip: _obscured ? 'Show key' : 'Hide key',
             icon: Icon(
               _obscured
-                  ? Icons.visibility_outlined
-                  : Icons.visibility_off_outlined,
+                  ? AppIcons.show
+                  : AppIcons.hide,
               color: t.inkSoft,
             ),
             onPressed: () => setState(() => _obscured = !_obscured),
           ),
         );
     return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -382,8 +355,8 @@ class _LockOverlayState extends ConsumerState<LockOverlay>
             'Reset your PIN',
             textAlign: TextAlign.center,
             style: TextStyle(
-              fontSize: 24,
-              height: 30 / 24,
+              fontSize: AppType.title1,
+              height: 34 / AppType.title1,
               fontWeight: FontWeight.w700,
               color: t.ink,
             ),
@@ -393,7 +366,7 @@ class _LockOverlayState extends ConsumerState<LockOverlay>
         Text(
           'Enter your recovery key, or the 6-digit backup PIN if you set one before. Your chats and keys stay as they are.',
           textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 15, height: 22 / 15, color: t.inkSoft),
+          style: TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: t.inkSoft),
         ),
         const SizedBox(height: 20),
         ShakeOnChange(
@@ -407,7 +380,7 @@ class _LockOverlayState extends ConsumerState<LockOverlay>
           autocorrect: false,
           enableSuggestions: false,
           autofillHints: const [AutofillHints.password],
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 15),
+          style: const TextStyle(fontFamily: 'monospace', fontSize: AppType.body),
           onChanged: (_) {
             if (_fieldError != null || _cardError != null) {
               setState(() {
@@ -422,7 +395,7 @@ class _LockOverlayState extends ConsumerState<LockOverlay>
           const SizedBox(height: 12),
           StatusBanner(
             message: _cardError!,
-            leading: Icon(Icons.error_outline, color: t.error),
+            leading: Icon(AppIcons.error, size: 18, color: t.error),
           ),
         ],
         const SizedBox(height: 16),

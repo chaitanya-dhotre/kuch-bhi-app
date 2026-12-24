@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../domain/entities/friend_request.dart';
+import '../../chat/message_offline_policy.dart' show kOfflineActionHint;
 
 enum RequestAction { accept, decline }
 
@@ -69,8 +71,8 @@ class RequestCard extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: t.ink,
-                              fontSize: 16,
-                              height: 1.375,
+                              fontSize: AppType.body,
+                              height: 22 / AppType.body,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
@@ -80,8 +82,8 @@ class RequestCard extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: t.inkSoft,
-                              fontSize: 13,
-                              height: 1.385,
+                              fontSize: AppType.subheadline,
+                              height: 20 / AppType.subheadline,
                             ),
                           ),
                         ],
@@ -128,11 +130,11 @@ class RequestCard extends StatelessWidget {
                     child: Padding(
                       padding: const EdgeInsets.only(top: 8),
                       child: Text(
-                        'Available online',
+                        kOfflineActionHint,
                         style: TextStyle(
-                          fontSize: 13,
-                          height: 18 / 13,
-                          color: t.inkFaint,
+                          fontSize: AppType.footnote,
+                          height: 18 / AppType.footnote,
+                          color: t.inkSoft,
                         ),
                       ),
                     ),

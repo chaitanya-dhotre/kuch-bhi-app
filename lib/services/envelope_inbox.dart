@@ -20,10 +20,20 @@ class EnvelopeInbox {
 
   Future<void>? _running;
   bool _again = false;
+  bool _started = false;
   void Function()? _unsubscribe;
+
+  /// The app is back in front. Android cuts the live connection meanwhile, so
+  /// a key that came then waits here, and its messages with it. Does nothing
+  /// before the first [run]: until the identity is ready no envelope opens,
+  /// and one that doesn't open is deleted.
+  Future<void> catchUp() async {
+    if (_started) await run();
+  }
 
   /// Single-flight: a call during a run runs once more after it.
   Future<void> run() {
+    _started = true;
     final running = _running;
     if (running != null) {
       _again = true;
@@ -96,6 +106,7 @@ class EnvelopeInbox {
   }
 
   void stop() {
+    _started = false;
     _unsubscribe?.call();
     _unsubscribe = null;
   }

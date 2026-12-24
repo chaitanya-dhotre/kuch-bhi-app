@@ -20,6 +20,20 @@ class WarmPopTokens {
   static const primary800 = Color(0xFF744C01);
   static const primary900 = Color(0xFF492F06);
 
+  // Own bubbles in a chat with its own colour (chat-capybara.md, "Colours").
+  // Marigold is primary100 / primary900.
+  static const chatRose = Color(0xFFFFE0E1);
+  static const chatRoseDark = Color(0xFF55262B);
+  static const chatLeaf = Color(0xFFD8F2D8);
+  static const chatLeafDark = Color(0xFF243E25);
+  static const chatWater = Color(0xFFCCF2F2);
+  static const chatWaterDark = Color(0xFF153E3E);
+  static const chatSky = Color(0xFFD6EDFF);
+  static const chatSkyDark = Color(0xFF193953);
+
+  /// Small grey text on them in dark: 4.66:1 or more on all five.
+  static const inkSoftOwnDark = Color(0xFFACA294);
+
   // Brand
   static const accent = primary500;
   static const accentPressed = primary600;
@@ -73,6 +87,10 @@ class WarmPopTokens {
   /// Motion B4 / C6: the scrim under sheets, dialogs and the bubble menu.
   static const scrim = Color(0x73000000); // black 45 %
 
+  /// Behind the chat's capybara menu: you still see what a row changes.
+  static const scrimSoft = Color(0x33000000); // black 20 %
+  static const scrimSoftDark = Color(0x6B000000); // black 42 %
+
   /// The single card shadow layer (foundation §4: max 2 shadow layers).
   ///
   /// Rendered with an explicit `BoxShadow`, NOT Material's `elevation`:
@@ -116,11 +134,9 @@ class WarmPopTokens {
   static const motionFast = Duration(milliseconds: 150);
   static const motionEnter = Duration(milliseconds: 200);
   static const motionBase = Duration(milliseconds: 250);
-  static const motionPage = Duration(milliseconds: 320);
   static const motionSlow = Duration(milliseconds: 400);
 
   /// Derived from the tokens above (L3 exits at 75 %, C1 flight, C2 arrive).
-  static const motionPagePop = Duration(milliseconds: 240);
   static const motionExit = Duration(milliseconds: 190);
   static const motionSend = Duration(milliseconds: 300);
   static const motionArrive = Duration(milliseconds: 180);
@@ -130,11 +146,34 @@ class WarmPopTokens {
   static const curveExit = Cubic(0.55, 0, 1, 0.45);
   static const curveMove = Cubic(0.77, 0, 0.175, 1);
 
-  /// Ratio 0.8: ~1.5 % overshoot, settles in ~300 ms.
-  static final springSoft = SpringDescription.withDampingRatio(
-    mass: 1,
-    stiffness: 400,
-    ratio: 0.8,
+  /// Move (wave 6): pages and sheets, no bounce. A spring can be caught and
+  /// turned round halfway and keeps its speed.
+  static final springPage = SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 380),
+  );
+
+  /// The same on the way out, shorter (L3).
+  static final springOut = SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 320),
+  );
+
+  /// Pop (wave 6): small things that grow from a point (menus, reactions,
+  /// badges, counts). About 2 % too big, then at rest.
+  static final springPop = SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 320),
+    bounce: .25,
+  );
+
+  /// The same going away: shorter, no bounce.
+  static final springPopOut = SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 200),
+  );
+
+  /// Glide: the mark of what is selected moves to the next one, with a trace
+  /// of bounce.
+  static final springGlide = SpringDescription.withDurationAndBounce(
+    duration: const Duration(milliseconds: 350),
+    bounce: .15,
   );
 
   /// Critically damped: a released drag never wobbles.

@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:ui' as ui;
+import 'dart:math' as math;
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:drift/drift.dart';
@@ -23,6 +23,7 @@ import '../../core/network/pocketbase_client.dart';
 import '../../core/utils/format_utils.dart';
 import '../../core/utils/group_visibility.dart';
 import '../../core/utils/jpeg_without_exif.dart';
+import '../../core/utils/media_utils.dart';
 import '../../core/utils/op_id.dart';
 import '../../core/utils/realtime_gate.dart';
 import '../../core/utils/serial_per_key.dart';
@@ -34,6 +35,7 @@ import '../../data/local/database/contact_key_store.dart';
 import '../../data/local/database/content_key_store.dart';
 import '../../core/crypto/inner_payload.dart';
 import '../../data/local/database/tables/app_settings_table.dart';
+import '../../data/local/database/tables/media_blob_table.dart' show BlobState;
 import '../../data/local/database/tables/outbox_table.dart';
 import '../../domain/entities/conversation.dart';
 import '../../domain/entities/group_invite.dart';
@@ -45,6 +47,7 @@ import '../../features/stickers/stickers.dart' show stickerBody;
 import '../offline/connectivity_signal.dart';
 import '../offline/outbox_worker.dart';
 import '../media/media_blob_store.dart';
+import '../media/media_preparer.dart';
 import '../ingest/ingest_batch.dart';
 import '../ingest/ingest_boundary.dart';
 import '../../services/app_config_service.dart';
@@ -148,6 +151,7 @@ class MessageRepositoryImpl implements MessageRepository {
     this.inbox,
     this.chain,
     this.senderKeys,
+    this.freeBytes = freeStorageBytes,
   }) {
     // ── Task 3: the OutboxWorker owns the drain FSM, the connectivity
     // listener (moved from _initConnectivityRetry) and stale-`sending`
@@ -206,8 +210,7 @@ class MessageRepositoryImpl implements MessageRepository {
       legacyKeys: _legacyKeysFor,
       epoch: () => _sessionEpoch,
       onMissingKey: _askForGroupKey,
-      onReady: (ids) => unawaited(decryptPass.runFor(ids).catchError(
-          (Object e) => debugPrint('[Envelope] body read failed: $e'))),
+      onReady: _rowsOpened,
       sessions: sessions,
       senderKeys: senderKeys,
       myId: () => storage.getCurrentUserId(),
@@ -224,9 +227,7 @@ class MessageRepositoryImpl implements MessageRepository {
       unawaited(envelopeQueue.run());
       unawaited(retryPendingMessages());
     };
-    sessions?.readyAfterResend = (id) => unawaited(decryptPass
-        .runFor([id]).catchError(
-            (Object e) => debugPrint('[Envelope] body read failed: $e')));
+    sessions?.readyAfterResend = (id) => _rowsOpened([id]);
     ingestBoundary.afterCommit = () => unawaited(envelopeQueue.run());
     encryption.onKeyArrived = () => unawaited(envelopeQueue.run());
     unawaited(_signalStart());
@@ -313,12 +314,6 @@ class MessageRepositoryImpl implements MessageRepository {
       _repairMissCounts.clear(); // and the repair give-up count is per-user
       _owedChats.clear(); // O3: no catch-up for the previous user's chats
       _p5Seen.clear(); // signal P5: the next account's groups get their pass
-      // P8 (F1 fix): the device-local outbox key lives in a
-      // session-scoped secure-storage slot, so the in-memory copy is
-      // session-scoped too. Without this, the next keyless enqueue in the
-      // new session seals under the OLD key whose slot was wiped — the row
-      // is unopenable by any future process.
-      deviceKeyStore.forget();
       if (authenticated) unawaited(_signalStart());
       // C (2026-10-14): the group-key memory is session-scoped too — without
       // this the next account would read the previous account's keys from
@@ -341,6 +336,7 @@ class MessageRepositoryImpl implements MessageRepository {
         inbox?.stop();
         chain?.stop(); // signal P5: no chain watch, no cached views
         senderKeys?.stop();
+        mediaUploadService.cancelVideo(); // its result has no owner any more
         _teardown();
       }
     });
@@ -378,6 +374,9 @@ class MessageRepositoryImpl implements MessageRepository {
   final SecureStorageService storage;
   final EncryptionService encryption;
   final MediaUploadService mediaUploadService;
+
+  /// Free storage on the phone, null = not known. A test gives its own.
+  final Future<int?> Function() freeBytes;
 
   /// Task 3: drain FSM + connectivity/auth hooks. Exposed for tests and
   /// for [retryOp]/[discardOp] delegation (Task 4 banner routes here).
@@ -718,6 +717,29 @@ class MessageRepositoryImpl implements MessageRepository {
   /// media row exists — see mediaFileProvider (#18).
   @override
   Stream<String> get mediaChanges => _mediaChangesCtrl.stream;
+
+  /// The keys of these rows just came: read their bodies, and load the media
+  /// that waited for its key.
+  void _rowsOpened(List<String> localIds) {
+    unawaited(decryptPass.runFor(localIds).catchError(
+        (Object e) => debugPrint('[Envelope] body read failed: $e')));
+    // A resend calls this inside its transaction; read once that is saved.
+    Zone.root.run(() => unawaited(_mediaKeysCame(localIds)));
+  }
+
+  Future<void> _mediaKeysCame(List<String> localIds) async {
+    try {
+      for (final id in localIds) {
+        final row = await db.messagesDao.getMessageByLocalId(id);
+        if (row?.serverId case final serverId?
+            when !kTextLikeTypes.contains(row!.type)) {
+          _mediaChangesCtrl.add(serverId);
+        }
+      }
+    } catch (e) {
+      debugPrint('[Media] key arrival not announced: $e');
+    }
+  }
 
   // ── Realtime subscription lifecycle ───────────────────────────
   //
@@ -2221,7 +2243,16 @@ class MessageRepositoryImpl implements MessageRepository {
 
     // B2/C2: the sent file IS the sender's cleartext copy — kept as a ready
     // blob (13.8), with the metadata the bubble needs from frame one.
-    final size = mediaType == 'image' ? await _imageSize(mediaFile) : null;
+    var size = mediaType == 'image' ? await imageSizeOf(mediaFile) : null;
+    if (mediaType == 'video' &&
+        thumbnailFile != null &&
+        videoWidth != null &&
+        videoHeight != null) {
+      final preview = await imageSizeOf(thumbnailFile);
+      if (preview != null) size = uprightLike(preview, videoWidth, videoHeight);
+    }
+    // Both rows say the full file's size: its pill shows it (C9a).
+    final fullSize = await mediaFile.length();
     String meta(File f) => mediaMetaJson(
           LocalMediaFile(
             file: f,
@@ -2231,6 +2262,7 @@ class MessageRepositoryImpl implements MessageRepository {
             expiresAt: MediaUploadService.retentionExpiry(mediaType, q),
             mimeType: lookupMimeType(f.path),
             fileName: p.basename(f.path),
+            fileSize: fullSize,
           ),
           {'quality': q},
         );
@@ -2323,20 +2355,303 @@ class MessageRepositoryImpl implements MessageRepository {
     }
   }
 
-  /// Width/height from the encoded header (no pixel decode).
-  static Future<(int, int)?> _imageSize(File f) async {
-    try {
-      final buffer = await ui.ImmutableBuffer.fromUint8List(
-        await f.readAsBytes(),
-      );
-      final d = await ui.ImageDescriptor.encoded(buffer);
-      final size = (d.width, d.height);
-      d.dispose();
-      buffer.dispose();
-      return size;
-    } catch (_) {
-      return null;
+  // ── Photos and videos as picked (wave 4, D8 and big videos) ───
+
+  late final MediaPreparer _preparer = MediaPreparer(
+    mediaUploadService,
+    freeBytes: freeBytes,
+  );
+
+  final _uploadFailures = StreamController<String>.broadcast();
+
+  @override
+  Stream<String> get uploadFailures => _uploadFailures.stream;
+
+  @override
+  Future<({Set<String> refused, int tooBig, int unreadable})> sendPicked({
+    required List<String> conversationIds,
+    required List<PickedMedia> items,
+    required String quality,
+  }) async {
+    final myId = await _myId();
+    final refused = <String>{};
+    Object? firstError;
+    for (final id in conversationIds) {
+      try {
+        await _assertCanSend(id);
+      } catch (e) {
+        firstError ??= e;
+        refused.add(id);
+      }
     }
+    final chats = [
+      for (final id in conversationIds)
+        if (!refused.contains(id)) id,
+    ];
+    if (chats.isEmpty) throw firstError!;
+
+    // Counts as sending from here on: the app can be left before the rows are
+    // there.
+    final holdId = 'picked-${generateOpId()}';
+    final hold = uploadTracker.start(holdId)!;
+    final ready = <_Picked>[];
+    var tooBig = 0;
+    var unreadable = 0;
+    try {
+      Future<_Picked?> take(PickedMedia item) async {
+        try {
+          return await _takePicked(item, quality);
+        } catch (e) {
+          debugPrint('[Media] picked ${item.type} left out: ${e.runtimeType}');
+          e is MediaTooBig ? tooBig++ : unreadable++;
+          _deleteQuietly(item.file);
+          return null;
+        }
+      }
+
+      for (var i = 0; i < items.length; i += 4) {
+        ready.addAll(
+          (await Future.wait(items.skip(i).take(4).map(take))).nonNulls,
+        );
+      }
+      if (ready.isEmpty) {
+        throw tooBig > 0 ? const MediaTooBig() : StateError('unreadable');
+      }
+      final plans = [for (final it in ready) ?it.plan];
+      if (plans.isNotEmpty) {
+        final sizes = [for (final p in plans) p.bytes];
+        // Every result stays; the biggest is there twice for a moment.
+        await _preparer.checkSpace(
+          sizes.fold(0, (a, b) => a + b) + sizes.reduce(math.max),
+        );
+      }
+      final ids = <String>[];
+      for (final (c, chat) in chats.indexed) {
+        final last = c == chats.length - 1;
+        final albumId = ready.length > 1 ? generateOpId() : null;
+        try {
+          for (final (i, it) in ready.indexed) {
+            final id = albumId != null && i == 0 ? albumId : generateOpId();
+            await _insertPicked(id, chat, myId, it, quality,
+                albumId: albumId, index: i, lastUse: last);
+            ids.add(id);
+          }
+        } catch (e) {
+          debugPrint('[Media] not queued for one chat: ${e.runtimeType}');
+          firstError = e;
+          refused.add(chat);
+        }
+      }
+      if (ids.isEmpty) throw firstError!;
+      if (ids.length == 1) {
+        unawaited(_uploadMediaMessage(ids.single).then((ok) {
+          if (!ok) _retryMediaSoon();
+        }));
+      } else {
+        // As an album: one after another, after a pass already running.
+        unawaited(() async {
+          await _mediaResume;
+          await resumeMediaUploads();
+        }());
+      }
+    } catch (_) {
+      for (final it in ready) {
+        _deleteQuietly(it.thumb);
+        it.plan == null
+            ? _deleteQuietly(it.file)
+            : await mediaBlobStore.dropSource(it.file.path);
+      }
+      rethrow;
+    } finally {
+      uploadTracker.end(holdId, hold);
+    }
+    return (refused: refused, tooBig: tooBig, unreadable: unreadable);
+  }
+
+  static void _deleteQuietly(File f) {
+    try {
+      f.deleteSync();
+    } catch (_) {}
+  }
+
+  /// Makes the preview and takes the file over; the slow work comes later.
+  Future<_Picked> _takePicked(PickedMedia item, String quality) async {
+    final video = item.type == 'video';
+    final seconds = !video
+        ? 0
+        : (item.trimEnd ??
+                  (await mediaUploadService.videoInfo(item.file)).seconds) -
+              (item.trimStart ?? 0);
+    if (video ? videoWontFit(item, seconds) : mediaTooBig(item.file)) {
+      throw const MediaTooBig();
+    }
+    final thumb = video
+        ? await mediaUploadService.generateVideoThumbnail(
+            item.file,
+            position: item.trimStart ?? -1,
+          )
+        : await mediaUploadService.generateImageThumbnail(item.file);
+    final preview = await imageSizeOf(thumb);
+    // GIFs and animated WebP go as they are.
+    if (!video && await MediaUploadService.isAnimatedImage(item.file)) {
+      return _Picked(item.file, thumb, 'image', null, preview, null);
+    }
+    return _Picked(
+      await mediaBlobStore.takeSource(generateOpId(), item.file),
+      thumb,
+      item.type,
+      PreparePlan.of(item, quality, seconds: seconds),
+      preview,
+      video ? seconds : null,
+    );
+  }
+
+  /// One message for [it] in [chat]: in the list at once, drawn from its
+  /// source until that is shrunk.
+  Future<void> _insertPicked(
+    String localId,
+    String chat,
+    String myId,
+    _Picked it,
+    String quality, {
+    required String? albumId,
+    required int index,
+    required bool lastUse,
+  }) async {
+    final now = DateTime.now();
+    final meta = _pickedMeta(it.type, quality,
+        file: it.file, size: it.size, seconds: it.seconds);
+    // Each chat needs files of its own; the last one takes these.
+    Future<File> own(File f) async => lastUse
+        ? f
+        : f.copy('${f.parent.path}/${generateOpId()}${p.extension(f.path)}');
+    final thumb = await own(it.thumb);
+    final whole = it.plan == null ? await own(it.file) : null;
+    final moved = <File>[];
+    try {
+      await db.transaction(() async {
+        await db.messagesDao.upsertMessage(
+          MessagesTableCompanion.insert(
+            localId: localId,
+            conversationId: chat,
+            senderId: myId,
+            type: it.type,
+            encryptedBody: '',
+            iv: '',
+            status: const Value('pending'),
+            albumId: Value(albumId),
+            albumIndex: Value(albumId == null ? null : index),
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        for (final (file, isThumb) in [
+          if (whole != null) (whole, false),
+          (thumb, true),
+        ]) {
+          final f = await mediaBlobStore.registerLocal(
+            blobId: mediaBlobId(localId, thumb: isThumb),
+            file: file,
+            meta: mediaMetaJson(meta(file), {'quality': quality}),
+            uploadPending: true,
+          );
+          if (f == null) throw StateError('session ended mid-send');
+          moved.add(f);
+        }
+        if (it.plan case final plan?) {
+          await mediaBlobStore.registerSource(
+            blobId: mediaBlobId(localId, thumb: false),
+            source: it.file,
+            meta: mediaMetaJson(meta(it.file), {
+              'quality': quality,
+              'prepare': plan.toJson(),
+            }),
+          );
+        }
+      });
+    } catch (_) {
+      moved.forEach(_deleteQuietly);
+      rethrow;
+    }
+  }
+
+  static LocalMediaFile Function(File) _pickedMeta(
+    String type,
+    String quality, {
+    required File file,
+    required (int, int)? size,
+    required int? seconds,
+  }) {
+    final bytes = file.lengthSync();
+    final until = MediaUploadService.retentionExpiry(type, quality);
+    return (f) => LocalMediaFile(
+          file: f,
+          width: size?.$1,
+          height: size?.$2,
+          durationSeconds: seconds,
+          expiresAt: until,
+          mimeType: lookupMimeType(f.path),
+          fileName: p.basename(f.path),
+          fileSize: bytes,
+        );
+  }
+
+  /// Shrinks the source of [localId] and puts the result in its place.
+  Future<void> _prepareMedia(
+    String localId,
+    MediaBlobTableData row,
+    Map<String, dynamic> meta,
+    UploadTicket ticket,
+  ) async {
+    final plan =
+        PreparePlan.fromJson(meta['prepare'] as Map<String, dynamic>);
+    final source = File(row.localPath!);
+    final made = await _preparer.prepare(
+      source,
+      plan,
+      Directory('${source.parent.path}/out'),
+      ticket,
+    );
+    // Other chats may still wait for the same source: they get it from here.
+    final shared =
+        await mediaBlobStore.dao.countUnder(source.parent.path) > 1;
+    final file = shared
+        ? await made.copy('${source.parent.path}/$localId${p.extension(made.path)}')
+        : made;
+    final thumbRow =
+        await mediaBlobStore.dao.byId(mediaBlobId(localId, thumb: true));
+    final thumb = thumbRow?.localPath;
+    var size = thumb == null ? null : await imageSizeOf(File(thumb));
+    var seconds = plan.seconds;
+    if (plan.type == 'video') {
+      final info = await mediaUploadService.videoInfo(file);
+      if (info.seconds > 0) seconds = info.seconds;
+      if (info case (seconds: _, width: final w?, height: final h?)) {
+        size = size == null ? (w, h) : uprightLike(size, w, h);
+      }
+    } else {
+      size = await imageSizeOf(file) ?? size;
+    }
+    if (ticket.cancelled) throw const UploadCancelled();
+    final done = _pickedMeta(plan.type, plan.quality,
+        file: file,
+        size: size,
+        seconds: plan.type == 'video' ? seconds : null);
+    final kept = await mediaBlobStore.registerLocal(
+      blobId: mediaBlobId(localId, thumb: false),
+      file: file,
+      meta: mediaMetaJson(done(file), {'quality': plan.quality}),
+      uploadPending: true,
+    );
+    if (kept == null) throw const UploadCancelled();
+    if (thumb != null) {
+      await mediaBlobStore.dao.setState(
+        mediaBlobId(localId, thumb: true),
+        BlobState.ready,
+        meta: mediaMetaJson(done(File(thumb)), {'quality': plan.quality}),
+      );
+    }
+    await mediaBlobStore.dropSource(source.path);
   }
 
   static Map<String, dynamic> _blobMeta(MediaBlobTableData? row) {
@@ -2382,12 +2697,46 @@ class MessageRepositoryImpl implements MessageRepository {
       }
       final conversationId = msg.conversationId;
       final mediaType = msg.type;
-      final fullRow = await mediaBlobStore.dao.byId(
+      var fullRow = await mediaBlobStore.dao.byId(
         mediaBlobId(localId, thumb: false),
       );
       // Done already (the latch clears with the upload); the status column
       // can't tell: receipts move an acked row to delivered mid-upload.
       if (fullRow != null && !fullRow.uploadPending) return true;
+      // Wave 4: shrunk first, offline too. Its source missing falls through
+      // to the check below.
+      final toDo = _blobMeta(fullRow);
+      if (toDo['prepare'] != null &&
+          fullRow?.localPath != null &&
+          await File(fullRow!.localPath!).exists()) {
+        final source = fullRow;
+        try {
+          await _prepareMedia(localId, source, toDo, ticket);
+        } on UploadCancelled {
+          return true;
+        } catch (e) {
+          if (ticket.cancelled || !stillValid()) return true;
+          debugPrint('[Media] not prepared: ${e.runtimeType}');
+          await mediaBlobStore.dao.setState(
+            source.blobId,
+            BlobState.ready,
+            meta: jsonEncode({
+              ...toDo,
+              'problem': switch (e) {
+                MediaTooBig() => 'too_big',
+                NoSpaceLeft() => 'no_space',
+                _ => null,
+              },
+              if (e is NoSpaceLeft) 'missing': e.missing,
+            }),
+          );
+          await db.messagesDao.updateMessageStatus(localId, 'failed');
+          return true;
+        }
+        fullRow = await mediaBlobStore.dao.byId(
+          mediaBlobId(localId, thumb: false),
+        );
+      }
       final thumbRow = await mediaBlobStore.dao.byId(
         mediaBlobId(localId, thumb: true),
       );
@@ -2497,6 +2846,7 @@ class MessageRepositoryImpl implements MessageRepository {
       } on MissingKeyException catch (e) {
         debugPrint('[Msg] Media key not ready, staying pending: $e');
         await db.messagesDao.updateMessageStatus(localId, 'pending');
+        _waitsForKey.add(localId);
         return false;
       } catch (e) {
         final transient = _isTransientUpload(e);
@@ -2705,8 +3055,17 @@ class MessageRepositoryImpl implements MessageRepository {
       }
       return !transient;
     } finally {
+      await _announceIfFailed(localId);
       uploadTracker.end(localId, ticket);
     }
+  }
+
+  /// However it failed, one place says so ([uploadFailures]).
+  Future<void> _announceIfFailed(String localId) async {
+    try {
+      final row = await db.messagesDao.getMessageByLocalId(localId);
+      if (row?.status == 'failed') _uploadFailures.add(row!.conversationId);
+    } catch (_) {} // the database is closing
   }
 
   /// The `message_media` record an earlier attempt made, or null (404).
@@ -2841,10 +3200,16 @@ class MessageRepositoryImpl implements MessageRepository {
       }
       if (!await _uploadMediaMessage(id)) {
         if (retryLater) _retryMediaSoon();
+        // One chat without its key says nothing about the next item; without
+        // a connection the rest would fail too.
+        if (_waitsForKey.remove(id)) continue;
         return;
       }
     }
   }
+
+  /// Uploads the last try left waiting for their chat's key.
+  final _waitsForKey = <String>{};
 
   void _retryMediaSoon() {
     _mediaResumeRetry?.cancel();
@@ -3906,6 +4271,7 @@ class MessageRepositoryImpl implements MessageRepository {
       var totalMsgs = 0;
       var totalRequests = 0;
       var rounds = 0;
+      var skipped = convs.isEmpty; // the chat list may have failed
 
       // One chat. True when it is LEFT (R1): a network failure or the
       // server's rate limit, kept for later. Anything else is skipped.
@@ -3990,8 +4356,10 @@ class MessageRepositoryImpl implements MessageRepository {
           return false;
         } catch (e) {
           debugPrint('[Sync] conversation ${conv.id} failed: $e');
-          return e is ClientException &&
+          final left = e is ClientException &&
               (e.statusCode == 0 || e.statusCode == 429);
+          if (!left) skipped = true;
+          return left;
         }
       }
 
@@ -4045,6 +4413,8 @@ class MessageRepositoryImpl implements MessageRepository {
         debugPrint(
           '[Sync] ${left.length} chats still left; they load when opened',
         );
+      } else if (!skipped) {
+        await db.settingsDao.deleteSetting(kHistoryRowsDue);
       }
       // R5: deleted-for-me and starred once for the whole account.
       await _syncDeletedForMeUser(myId);
@@ -4937,12 +5307,17 @@ class MessageRepositoryImpl implements MessageRepository {
       if (!light || bodyCache.length == 0) {
         unawaited(prewarmHomePreviews());
       }
+      unawaited(inbox?.catchUp());
       // O1: during a restore the history sync fetches every chat itself, and
       // with no key pair yet nothing fetched could be read. SSE is already
-      // reconnected above; only local work runs.
+      // reconnected above; only local work runs. A phone that has deleted its
+      // old key (signal P6) is set up: its identity key says so.
       final deferred = _historySyncRunning
           ? 'sync'
-          : (await encryption.hasDeviceKeyPair() ? null : 'nokey');
+          : (await encryption.hasDeviceKeyPair() ||
+                    await encryption.hasIdentityKey()
+                ? null
+                : 'nokey');
       if (deferred != null) {
         debugPrint('[Msg] resync deferred — reason=$deferred '
             'path=${light ? 'light' : 'full'}');
@@ -6361,7 +6736,8 @@ class MessageRepositoryImpl implements MessageRepository {
     // Spec D5 / review C1: never drop a local-only bubble into a signed-out
     // (wiped) session — straggler timers from the previous account land here.
     if (!_pb.authStore.isValid) return;
-    final id = 'sys_${_uuid.v4()}';
+    final prefix = body == kRemovedFromGroupCopy ? kRemovedLinePrefix : 'sys_';
+    final id = '$prefix${_uuid.v4()}';
     final now = at ?? DateTime.now();
     await db.messagesDao.upsertMessage(
       MessagesTableCompanion.insert(
@@ -7284,7 +7660,7 @@ class MessageRepositoryImpl implements MessageRepository {
       if (f.getStringValue('reason') == 'removed') {
         await _emitLocalSystemMessage(
           conv.id,
-          'You were removed from this group',
+          kRemovedFromGroupCopy,
           at: until,
         );
       }
@@ -7341,7 +7717,7 @@ class MessageRepositoryImpl implements MessageRepository {
       // C: storage semantics + RAM eviction (write-through).
       await encryption.clearCurrentGroupKey(convId);
       await storage.delete(key: 'contact_key_${convId}_gk');
-      await _emitLocalSystemMessage(convId, 'You were removed from this group');
+      await _emitLocalSystemMessage(convId, kRemovedFromGroupCopy);
     } catch (e) {
       debugPrint('[Group] membership-loss cleanup failed: $e');
     }
@@ -7510,6 +7886,21 @@ class MessageRepositoryImpl implements MessageRepository {
       ),
     );
   }
+}
+
+/// A picked item with its preview made and its file taken over.
+class _Picked {
+  const _Picked(
+      this.file, this.thumb, this.type, this.plan, this.size, this.seconds);
+
+  final File file;
+  final File thumb;
+  final String type;
+
+  /// What is still to be done to [file]; null = it goes as it is.
+  final PreparePlan? plan;
+  final (int, int)? size;
+  final int? seconds;
 }
 
 final messageRepositoryProvider = Provider<MessageRepository>((ref) {

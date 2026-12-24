@@ -1,14 +1,33 @@
 import 'package:flutter/material.dart';
-import 'page_motion.dart';
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
+import '../utils/emoji_fonts.dart';
+import 'app_icons.dart';
+import 'app_type.dart';
 import 'tokens.dart';
 
+/// Every theme as first built. The same choice must give the same object:
+/// Flutter takes a new one for a theme change and rebuilds every screen on
+/// every frame of a cross-fade.
+final _built = <(bool, bool, String?), ThemeData>{};
+
+/// See-through system bars with icons that can be read on a [page] this bright.
+SystemUiOverlayStyle systemBarsFor(Brightness page) =>
+    (page == Brightness.dark
+            ? SystemUiOverlayStyle.light
+            : SystemUiOverlayStyle.dark)
+        .copyWith(
+          statusBarColor: Colors.transparent,
+          systemNavigationBarColor: Colors.transparent,
+        );
+
 ThemeData warmPopLight({String? fontFamily}) =>
-    _build(ColorTokens.light, Brightness.light, fontFamily);
+    _built[(false, false, fontFamily)] ??=
+        _build(ColorTokens.light, Brightness.light, fontFamily);
 
 /// AMOLED: Warm Pop on a pure-black ground (preserves the app's existing
 /// theme-mode option — matches the legacy AMOLED palette's black surfaces).
 ThemeData warmPopDark({bool amoled = false, String? fontFamily}) =>
-    _build(amoled ? const ColorTokens(
+    _built[(true, amoled, fontFamily)] ??= _build(amoled ? const ColorTokens(
       bg: Colors.black,
       // A raised card needs a surface that differs from the page ground.
       // With bg == surface == pure black the card was invisible (and a
@@ -33,6 +52,75 @@ ThemeData warmPopDark({bool amoled = false, String? fontFamily}) =>
       accentText: WarmPopTokens.primary300,
     ) : ColorTokens.dark, Brightness.dark, fontFamily);
 
+final _fallback = ['sans-serif', ...emojiFontFamilies];
+
+/// Every Material text style on [AppType]'s sizes, so a widget that takes one
+/// from the theme can't bring in a size of its own. Letters are spaced as the
+/// font draws them: Material adds up to half a dp between them.
+const _text = TextTheme(
+  displayLarge: _title1,
+  displayMedium: _title1,
+  displaySmall: _title1,
+  headlineLarge: _title1,
+  headlineMedium: _title1,
+  headlineSmall: _title3,
+  titleLarge: _title3,
+  titleMedium: _strong,
+  titleSmall: TextStyle(
+    fontSize: AppType.subheadline,
+    fontWeight: FontWeight.w600,
+    height: 22 / AppType.subheadline,
+    letterSpacing: 0,
+  ),
+  bodyLarge: TextStyle(
+    fontSize: AppType.body,
+    height: 22 / AppType.body,
+    letterSpacing: 0,
+  ),
+  bodyMedium: TextStyle(
+    fontSize: AppType.subheadline,
+    height: 22 / AppType.subheadline,
+    letterSpacing: 0,
+  ),
+  bodySmall: TextStyle(
+    fontSize: AppType.footnote,
+    height: 18 / AppType.footnote,
+    letterSpacing: 0,
+  ),
+  labelLarge: _strong,
+  labelMedium: TextStyle(
+    fontSize: AppType.caption1,
+    fontWeight: FontWeight.w600,
+    height: 16 / AppType.caption1,
+    letterSpacing: 0,
+  ),
+  labelSmall: TextStyle(
+    fontSize: AppType.caption2,
+    fontWeight: FontWeight.w600,
+    height: 14 / AppType.caption2,
+    letterSpacing: .06,
+  ),
+);
+
+const _title1 = TextStyle(
+  fontSize: AppType.title1,
+  fontWeight: FontWeight.w700,
+  height: 34 / AppType.title1,
+  letterSpacing: -.02,
+);
+const _title3 = TextStyle(
+  fontSize: AppType.title3,
+  fontWeight: FontWeight.w700,
+  height: 26 / AppType.title3,
+  letterSpacing: 0,
+);
+const _strong = TextStyle(
+  fontSize: AppType.body,
+  fontWeight: FontWeight.w600,
+  height: 22 / AppType.body,
+  letterSpacing: 0,
+);
+
 ThemeData _build(ColorTokens c, Brightness brightness, String? fontFamily) {
   final scheme = ColorScheme(
     brightness: brightness,
@@ -53,29 +141,16 @@ ThemeData _build(ColorTokens c, Brightness brightness, String? fontFamily) {
     useMaterial3: true,
     colorScheme: scheme,
     scaffoldBackgroundColor: c.bg,
-    pageTransitionsTheme: warmPopPageTransitions,
     extensions: [c],
     // P11: null = system font (default); 'PlusJakartaSans' when chosen (L2).
     fontFamily: fontFamily,
-    // Flutter draws text itself, so it misses the emoji pack native apps get
-    // from Play services. Only new emoji live here; older ones keep the phone's look.
-    fontFamilyFallback: const ['NotoEmojiNew'],
-    textTheme: const TextTheme(
-      headlineMedium: TextStyle(
-          fontSize: 24,
-          fontWeight: FontWeight.w700,
-          letterSpacing: -.02,
-          height: 1.25),
-      titleMedium:
-          TextStyle(fontSize: 16, fontWeight: FontWeight.w600, height: 1.35),
-      bodyMedium: TextStyle(fontSize: 15, height: 1.45),
-      bodySmall: TextStyle(fontSize: 13, height: 1.38),
-      labelSmall: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w600,
-          height: 1.27,
-          letterSpacing: .06),
-    ),
+    // Behind the phone's font: only the emoji versions it lacks, loaded at
+    // start-up (core/utils/emoji_fonts.dart).
+    // 'sans-serif' first: Flutter asks for "Roboto", which Android doesn't have
+    // under that name, and with only the emoji font behind it Android picks a
+    // font per letter (Source Sans, and digits that sit high).
+    fontFamilyFallback: _fallback,
+    textTheme: _text,
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         backgroundColor: c.accent,
@@ -83,12 +158,15 @@ ThemeData _build(ColorTokens c, Brightness brightness, String? fontFamily) {
         minimumSize: const Size(0, 48),
         shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd)),
-        textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+        textStyle: _text.labelLarge!.copyWith(
+          fontFamily: fontFamily,
+          fontFamilyFallback: _fallback,
+        ),
       ),
     ),
     snackBarTheme: SnackBarThemeData(
       backgroundColor: c.ink,
-      contentTextStyle: TextStyle(color: c.bg, fontSize: 14),
+      contentTextStyle: TextStyle(color: c.bg, fontSize: AppType.subheadline),
       behavior: SnackBarBehavior.floating,
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd)),
@@ -100,11 +178,11 @@ ThemeData _build(ColorTokens c, Brightness brightness, String? fontFamily) {
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(WarmPopTokens.radiusXl)),
       titleTextStyle: TextStyle(
-          fontSize: 20,
-          height: 26 / 20,
+          fontSize: AppType.title3,
+          height: 26 / AppType.title3,
           fontWeight: FontWeight.w700,
           color: c.ink),
-      contentTextStyle: TextStyle(fontSize: 15, height: 22 / 15, color: c.ink),
+      contentTextStyle: TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: c.ink),
     ),
     bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: c.surface,
@@ -113,19 +191,24 @@ ThemeData _build(ColorTokens c, Brightness brightness, String? fontFamily) {
           borderRadius: BorderRadius.vertical(
               top: Radius.circular(WarmPopTokens.radiusLg))),
     ),
-    // Calm-rest A6: ink label, inkSoft others, 2 dp accent bar, full tab width.
+    // Ink label, inkSoft others; `PillTabs` draws the mark.
     tabBarTheme: TabBarThemeData(
       labelColor: c.ink,
       unselectedLabelColor: c.inkSoft,
       labelStyle: const TextStyle(
-          fontSize: 15, height: 22 / 15, fontWeight: FontWeight.w600),
+          fontSize: AppType.subheadline, height: 22 / AppType.subheadline, fontWeight: FontWeight.w600),
       unselectedLabelStyle: const TextStyle(
-          fontSize: 15, height: 22 / 15, fontWeight: FontWeight.w600),
+          fontSize: AppType.subheadline, height: 22 / AppType.subheadline, fontWeight: FontWeight.w600),
       indicatorSize: TabBarIndicatorSize.tab,
-      indicator: UnderlineTabIndicator(
-          borderSide: BorderSide(color: c.accent, width: 2)),
-      dividerColor: c.line,
+      indicatorAnimation: TabIndicatorAnimation.elastic,
+      dividerColor: Colors.transparent,
+      dividerHeight: 0,
     ),
     dividerColor: c.line,
+    // Flutter's own back and close buttons, in our drawing.
+    actionIconTheme: ActionIconThemeData(
+      backButtonIconBuilder: (_) => const Icon(AppIcons.back),
+      closeButtonIconBuilder: (_) => const Icon(AppIcons.close),
+    ),
   );
 }

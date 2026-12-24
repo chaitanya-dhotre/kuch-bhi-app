@@ -77,7 +77,7 @@ String? keyChangeLineUserId(String localId) {
 
 String keyChangeLineText(String? name) {
   final who = (name == null || name.trim().isEmpty) ? 'A contact' : name.trim();
-  return "$who's security code changed. Tap to compare.";
+  return "$who's security code changed. Tap to check it.";
 }
 
 /// Signal P4 lines (§8 table): the kind rides in the line's id
@@ -90,21 +90,26 @@ abstract final class IdLine {
 }
 
 String keyChangeLineTextFor(String localId, String? name) {
-  final who = (name == null || name.trim().isEmpty) ? 'A contact' : name.trim();
+  final known = name != null && name.trim().isNotEmpty;
+  final who = known ? name.trim() : 'A contact';
+  final them = known ? who : 'them';
   final rest = localId.startsWith(kKeyChangeLinePrefix)
       ? localId.substring(kKeyChangeLinePrefix.length)
       : '';
   final cut = rest.indexOf('_');
   final kind = cut < 0 ? '' : rest.substring(cut + 1).split('-').first;
   return switch (kind) {
-    IdLine.switched => "$who's phone moved to the new encryption",
+    IdLine.switched =>
+      '$who updated to stronger security. Nothing for you to do.',
     IdLine.reset =>
-      '$who moved to a new phone, confirmed with their recovery key',
+      '$who reinstalled Kuch Bhi or changed phones, and confirmed it with '
+          'their recovery key',
     IdLine.forced =>
-      'Unconfirmed security code change. Check it with $who in person '
-          'or on a video call',
+      "$who's security code changed, and nothing proves it was $them. Check "
+          'the code together in person or on a video call before you chat.',
     IdLine.quiet =>
-      "$who's security code changed but couldn't be confirmed yet. Verify",
+      "$who's security code changed, but this phone couldn't confirm it yet. "
+          'Tap to check it with $them.',
     _ => keyChangeLineText(name),
   };
 }

@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 
 import '../../../core/network/pocketbase_client.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_sheet.dart';
@@ -152,7 +153,7 @@ class MessageInfoSheet extends ConsumerWidget {
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
               child: Text(
                 'Sent ${infoTime(message.createdAt)}',
-                style: TextStyle(fontSize: 13, color: t.inkSoft),
+                style: TextStyle(fontSize: AppType.footnote, color: t.inkSoft),
               ),
             ),
             body,
@@ -168,7 +169,7 @@ class MessageInfoSheet extends ConsumerWidget {
       liveRegion: true,
       child: Text(
         text,
-        style: TextStyle(fontSize: 15, color: context.t.inkSoft),
+        style: TextStyle(fontSize: AppType.subheadline, color: context.t.inkSoft),
       ),
     ),
   );
@@ -193,14 +194,14 @@ class MessageInfoSheet extends ConsumerWidget {
                     name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 15, color: t.ink),
+                    style: TextStyle(fontSize: AppType.body, color: t.ink),
                   ),
                 ),
                 if (time != null) ...[
                   const SizedBox(width: 12),
                   Text(
                     time,
-                    style: TextStyle(fontSize: 13, color: t.inkSoft),
+                    style: TextStyle(fontSize: AppType.footnote, color: t.inkSoft),
                   ),
                 ],
               ],

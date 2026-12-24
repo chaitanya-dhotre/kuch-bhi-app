@@ -53,8 +53,10 @@ abstract class AuthRepository {
   /// Returns null if not authenticated.
   Future<User?> getCurrentUser();
 
-  /// Sign out and clear all local auth state.
-  Future<void> signOut();
+  /// Backs up what is waiting (8 s at most), then clears this phone. False,
+  /// with nothing cleared: the newest messages' keys could not be saved, and
+  /// only [force] signs out without them.
+  Future<bool> signOut({bool force = false});
 
   /// Throttled (30 min) login refresh, on cold start and resume. A skipped
   /// call answers [SessionCheck.ok].

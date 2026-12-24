@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/tokens.dart';
+import '../theme/app_type.dart';
 
 /// Unread/counter pill. Renders nothing when [count] is <= 0.
 class AppBadge extends StatelessWidget {
@@ -23,8 +24,8 @@ class AppBadge extends StatelessWidget {
       child: Text(
         label,
         style: TextStyle(
-          fontSize: 11,
-          height: 1.27,
+          fontSize: AppType.caption2,
+          height: 14 / AppType.caption2,
           fontWeight: FontWeight.w800,
           letterSpacing: .06,
           color: t.onAccent,

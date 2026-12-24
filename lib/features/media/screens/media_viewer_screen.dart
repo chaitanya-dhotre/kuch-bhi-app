@@ -1,16 +1,18 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gal/gal.dart';
-import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../../core/constants/app_strings.dart';
-import '../../../core/router/app_router.dart' show AppRoutes;
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/app_theme.dart';
+import '../../../core/theme/page_motion.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../core/widgets/busy_spinner.dart';
@@ -20,7 +22,7 @@ import '../../../domain/entities/message.dart';
 import '../../chat/providers/chat_provider.dart';
 import '../../chat/widgets/expiry_badge.dart';
 import '../../chat/widgets/media_retry.dart';
-import '../../home/message_search.dart' show pendingChatJumpProvider;
+import '../../chat/show_in_chat.dart';
 import '../../settings/providers/font_provider.dart';
 import '../../share/send_to.dart' show forwardable;
 import '../../share/share_target_screen.dart' show forwardWithPicker;
@@ -95,19 +97,26 @@ class MediaViewerArgs {
       ];
 }
 
-/// A5: pushes the viewer now, on a see-through fade route. Never await a
-/// load before calling this.
+/// A5: pushes the viewer now, on a see-through route. Never await a load
+/// before calling this.
 void pushMediaViewer(BuildContext context, MediaViewerArgs args) {
-  final still = MediaQuery.disableAnimationsOf(context);
-  Navigator.of(context).push(PageRouteBuilder<void>(
-    opaque: false,
-    transitionDuration: still ? Duration.zero : WarmPopTokens.motionBase,
-    reverseTransitionDuration: still ? Duration.zero : WarmPopTokens.motionFast,
-    pageBuilder: (_, __, ___) => MediaViewerScreen(args: args),
-    transitionsBuilder: (_, animation, __, child) =>
-        FadeTransition(opacity: animation, child: child),
-  ));
+  // The keyboard goes, and stays away: coming back with the viewer, it moved
+  // the chat while the photo was flying home.
+  FocusManager.instance.primaryFocus?.unfocus();
+  Navigator.of(context).push(
+    KbPageRoute<void>.photo(builder: (_) => MediaViewerScreen(args: args)),
+  );
 }
+
+const _window = MethodChannel('kuch_bhi/window');
+
+/// Under the front camera as well. By default Android makes the window that
+/// much shorter when the system bars hide, and a centred photo moves.
+void _useWholeScreen(bool on) => unawaited(
+  _window.invokeMethod<void>('useWholeScreen', on).catchError((Object _) {
+    // No channel in Dart-only tests.
+  }),
+);
 
 /// C10 / 12.5 E5: the fullscreen shell. It owns system UI, chrome auto-hide,
 /// the top bar, swipe-down and the pager; each page owns its media.
@@ -128,16 +137,30 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
   late int _index = widget.args.initialIndex.clamp(0, _items.length - 1);
 
   bool _chrome = true;
+  bool _closing = false;
   bool _saving = false;
   bool _sharing = false;
   bool _zoomed = false;
   bool _videoPlaying = false;
   LocalMediaFile? _pageFile;
 
-  double _dragDy = 0;
-  double _snapFrom = 0;
-  late final _snapAnim =
-      AnimationController(vsync: this, duration: WarmPopTokens.motionFast);
+  /// How far the finger has dragged the media, in dp.
+  late final _drag = AnimationController.unbounded(vsync: this);
+
+  /// The way in and out: 0 = in the chat, 1 = open.
+  late final Animation<double> _page = ModalRoute.of(context)!.animation!;
+
+  /// The bars come in the second half of the way in, and go with a drag.
+  late final Animation<double> _bars = AnimationMin(
+    _page.drive(CurveTween(curve: const Interval(.5, 1))),
+    _drag.drive(
+      Animatable.fromCallback((dy) => (1 - dy.abs() / 90).clamp(0.0, 1.0)),
+    ),
+  );
+
+  /// The system bars' room. Kept while they are hidden, so ours don't move.
+  EdgeInsets _pad = EdgeInsets.zero;
+  Orientation? _padFor;
 
   Timer? _chromeTimer;
 
@@ -148,16 +171,32 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
   void initState() {
     super.initState();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    _snapAnim.addListener(
-        () => setState(() => _dragDy = _snapFrom * (1 - _snapAnim.value)));
+    _useWholeScreen(true);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final now = MediaQuery.viewPaddingOf(context);
+    final orientation = MediaQuery.orientationOf(context);
+    _pad = orientation != _padFor
+        ? now
+        : EdgeInsets.fromLTRB(
+            math.max(_pad.left, now.left),
+            math.max(_pad.top, now.top),
+            math.max(_pad.right, now.right),
+            math.max(_pad.bottom, now.bottom),
+          );
+    _padFor = orientation;
   }
 
   @override
   void dispose() {
     _chromeTimer?.cancel();
-    _snapAnim.dispose();
+    _drag.dispose();
     _pager.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    _useWholeScreen(false);
     super.dispose();
   }
 
@@ -204,7 +243,7 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
     setState(() {
       _index = index;
       _zoomed = false;
-      _dragDy = 0;
+      _drag.value = 0;
       _pageFile = null;
       _videoPlaying = false;
     });
@@ -234,22 +273,50 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
     };
   }
 
-  void _onDragUpdate(double dy) {
-    _snapAnim.stop();
-    setState(() => _dragDy += dy);
+  int _fingers = 0;
+
+  /// Two fingers are on a photo: they zoom. Paging and drag-to-close each
+  /// listen for one finger and claim a touch after less than half the zoom's
+  /// distance, so they step aside, as they do while zoomed.
+  bool _pinching = false;
+
+  void _onFingers(int change) {
+    _fingers = math.max(0, _fingers + change);
+    // Halfway to the next page the swipe goes on, or it would stop there.
+    final pinching =
+        _fingers > 1 &&
+        !_isVideo &&
+        (_pager.page! - _index).abs() < .001;
+    if (pinching == _pinching) return;
+    setState(() => _pinching = pinching);
+    if (pinching && _drag.value != 0) _backToRest();
   }
 
+  void _onDragUpdate(double dy) => _drag.value += dy;
+
   void _onDragEnd(DragEndDetails d) {
-    if (_dragDy.abs() > 120 || (d.primaryVelocity ?? 0).abs() > 600) {
+    final speed = d.primaryVelocity ?? 0;
+    final flick = speed.abs() > 600;
+    // Thrown back towards the middle: it stays.
+    final back = flick && speed.sign != _drag.value.sign;
+    if (!back && (flick || _drag.value.abs() > 120)) {
+      if (ModalRoute.of(context) case final KbPageRoute<dynamic> route) {
+        route.leaveAt(speed / MediaQuery.sizeOf(context).height);
+      }
       Navigator.of(context).pop();
       return;
     }
+    _backToRest(speed);
+  }
+
+  void _backToRest([double speed = 0]) {
     if (MediaQuery.disableAnimationsOf(context)) {
-      setState(() => _dragDy = 0);
+      _drag.value = 0;
       return;
     }
-    _snapFrom = _dragDy;
-    _snapAnim.forward(from: 0);
+    _drag.animateWith(
+      SpringSimulation(WarmPopTokens.springDrag, _drag.value, 0, speed),
+    );
   }
 
   Future<void> _save(BuildContext context, LocalMediaFile file) async {
@@ -321,14 +388,8 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
   /// D-10: closes the viewer and shows [m] in its chat. A chat already open
   /// under the viewer takes the jump and pops back to itself; otherwise
   /// (Media & docs from Home's group info) the chat is opened at it.
-  void _showInChat(Message m, Conversation conv) {
-    final jump = ref.read(pendingChatJumpProvider.notifier);
-    jump.state = (conversationId: conv.id, localId: m.localId);
-    if (jump.state == null) return;
-    final router = GoRouter.maybeOf(context);
-    Navigator.of(context).pop();
-    router?.push(AppRoutes.chat, extra: conv);
-  }
+  void _showInChat(Message m, Conversation conv) =>
+      showInChat(context, ref, conv, messageId: m.localId, close: true);
 
   void _reply(Message m) {
     ref.read(replyProvider(widget.args.conversationId).notifier).state = m;
@@ -356,38 +417,67 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
     final canForward = message != null && forwardable(message);
     // D-10: one fixed height whatever the item, so the scrubber never jumps.
     final actionsHeight = canReply || canForward
-        ? MediaQuery.textScalerOf(context).scale(20) +
-              36 +
-              MediaQuery.paddingOf(context).bottom
+        ? MediaQuery.textScalerOf(context).scale(20) + 36 + _pad.bottom
         : 0.0;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle(
-        statusBarColor: clear,
-        systemNavigationBarColor: clear,
-        statusBarIconBrightness: Brightness.light,
-        statusBarBrightness: Brightness.dark,
-        systemNavigationBarIconBrightness: Brightness.light,
+      // [this.context] has the app's own theme.
+      value: systemBarsFor(
+        _closing ? Theme.of(this.context).brightness : Brightness.dark,
       ),
-      child: Scaffold(
+      child: PopScope(
+        // Now, not when the flight has landed.
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) return;
+          SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+          setState(() => _closing = true);
+        },
+        child: Scaffold(
         backgroundColor: clear,
+        // The keyboard is still leaving when the photo is on its way in.
+        resizeToAvoidBottomInset: false,
         body: Stack(
           fit: StackFit.expand,
           children: [
             // C3: the ground fades as the media is dragged away.
-            ColoredBox(
-              color: t.bg.withValues(
-                  alpha: (1 - _dragDy.abs() / 300).clamp(0.3, 1.0)),
+            AnimatedBuilder(
+              animation: Listenable.merge([_page, _drag]),
+              builder: (_, _) => ColoredBox(
+                color: t.bg.withValues(
+                  alpha:
+                      _page.value.clamp(0, 1) *
+                      (1 - _drag.value.abs() / 300).clamp(0.3, 1.0),
+                ),
+              ),
             ),
-            Transform.translate(
-              offset: Offset(0, _dragDy),
+            AnimatedBuilder(
+              animation: _drag,
+              builder: (context, child) => Transform.translate(
+                offset: Offset(0, _drag.value),
+                // A little smaller under the finger, so it reads as held.
+                child: Transform.scale(
+                  scale:
+                      1 -
+                      .25 *
+                          (_drag.value.abs() / MediaQuery.sizeOf(context).height)
+                              .clamp(0, 1),
+                  child: child,
+                ),
+              ),
+              // What doesn't fly, fades: a photo with no tile to go to.
+              child: FadeTransition(
+              opacity: _page,
               child: Semantics(
                 customSemanticsActions: _pageActions(),
+                child: Listener(
+                onPointerDown: (_) => _onFingers(1),
+                onPointerUp: (_) => _onFingers(-1),
+                onPointerCancel: (_) => _onFingers(-1),
                 child: PageView.builder(
                 controller: _pager,
                 // E6: paging only at fit; a zoomed photo owns horizontal
                 // drags for panning.
-                physics: _zoomed
+                physics: _zoomed || _pinching
                     ? const NeverScrollableScrollPhysics()
                     : const PageScrollPhysics(),
                 onPageChanged: _onPageChanged,
@@ -403,12 +493,14 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
                     timestamp: item.timestamp ?? widget.args.timestamp,
                     heroTag: item.heroTag ?? mediaHeroTag(item.serverId),
                     thumbPath: item.thumbPath,
+                    bars: _bars,
+                    pad: _pad,
                     bottomInset: actionsHeight,
                     active: i == _index,
                     chromeShown: shown,
                     onTap: _onTap,
-                    onDragUpdate: _onDragUpdate,
-                    onDragEnd: _onDragEnd,
+                    onDragUpdate: _pinching ? null : _onDragUpdate,
+                    onDragEnd: _pinching ? null : _onDragEnd,
                     onZoomChanged: (zoomed) {
                       if (zoomed != _zoomed) setState(() => _zoomed = zoomed);
                     },
@@ -425,6 +517,8 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
                     },
                   );
                 },
+              ),
+              ),
               ),
               ),
             ),
@@ -453,20 +547,24 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
           ],
         ),
       ),
+      ),
     );
   }
 
   String get _senderName => _current.senderName ?? widget.args.senderName;
 
-  String get _date => DateFormat('MMM d, yyyy · HH:mm')
+  String get _date => DateFormat('d MMM y · HH:mm')
       .format((_current.timestamp ?? widget.args.timestamp).toLocal());
 
-  Widget _chromeLayer(bool shown, bool still, Widget child) => AnimatedOpacity(
-        opacity: shown ? 1 : 0,
-        duration: still ? Duration.zero : WarmPopTokens.motionFast,
-        child: IgnorePointer(
-          ignoring: !shown,
-          child: ExcludeSemantics(excluding: !shown, child: child),
+  Widget _chromeLayer(bool shown, bool still, Widget child) => FadeTransition(
+        opacity: _bars,
+        child: AnimatedOpacity(
+          opacity: shown ? 1 : 0,
+          duration: still ? Duration.zero : WarmPopTokens.motionFast,
+          child: IgnorePointer(
+            ignoring: !shown,
+            child: ExcludeSemantics(excluding: !shown, child: child),
+          ),
         ),
       );
 
@@ -483,8 +581,8 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
     return ColoredBox(
       // B3: flat 64% scrim, no gradient (C1).
       color: t.bg.withValues(alpha: .64),
-      child: SafeArea(
-        bottom: false,
+      child: Padding(
+        padding: _pad.copyWith(bottom: 0),
         child: Padding(
           padding: const EdgeInsets.all(4),
           child: Row(
@@ -493,7 +591,7 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
                 tooltip: 'Close',
                 color: t.ink,
                 onPressed: () => Navigator.of(context).maybePop(),
-                icon: const Icon(Icons.close),
+                icon: const Icon(AppIcons.close),
               ),
               const SizedBox(width: 4),
               Expanded(
@@ -569,7 +667,7 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
                   onPressed: () => _share(context, file),
                   icon: _sharing
                       ? const BusySpinner(size: 24)
-                      : const Icon(Icons.share_outlined),
+                      : const Icon(AppIcons.share),
                 ),
                 IconButton(
                   tooltip: 'Save to gallery',
@@ -577,7 +675,7 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
                   onPressed: () => _save(context, file),
                   icon: _saving
                       ? const BusySpinner(size: 24)
-                      : const Icon(Icons.download_outlined),
+                      : const Icon(AppIcons.save),
                 ),
               ],
             ],
@@ -609,17 +707,17 @@ class _MediaViewerScreenState extends ConsumerState<MediaViewerScreen>
         );
     return ColoredBox(
       color: t.bg.withValues(alpha: .64),
-      child: SafeArea(
-        top: false,
+      child: Padding(
+        padding: _pad.copyWith(top: 0),
         child: SizedBox(
           height: MediaQuery.textScalerOf(context).scale(20) + 36,
           child: Row(
             children: [
               if (canReply)
-                action(Icons.reply_rounded, 'Reply', () => _reply(message)),
+                action(AppIcons.reply, 'Reply', () => _reply(message)),
               if (canForward)
                 action(
-                  Icons.shortcut_rounded,
+                  AppIcons.forward,
                   'Forward',
                   () => forwardWithPicker(context, [message]),
                 ),

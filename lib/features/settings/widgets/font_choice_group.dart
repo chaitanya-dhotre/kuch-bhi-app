@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/theme/app_icons.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../core/widgets/settings_tile.dart';
 import '../providers/font_provider.dart';
-import 'theme_mode_group.dart';
+import '../../../core/widgets/check_disc.dart';
 
 /// Registry R18: System default / Plus Jakarta Sans, each title drawn in
 /// its own font (the row is its preview). Settings and the restore wait.
@@ -42,7 +43,7 @@ class FontChoiceGroup extends ConsumerWidget {
           child: DefaultTextStyle.merge(
             style: TextStyle(fontFamily: font.fontFamily ?? systemFamily),
             child: SettingsTile(
-              icon: Icons.text_fields,
+              icon: AppIcons.font,
               title: font.label,
               trailing: CheckDisc(selected: font == current),
               onTap: () => _setFont(context, ref, font),

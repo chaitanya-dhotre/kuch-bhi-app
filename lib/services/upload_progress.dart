@@ -34,10 +34,38 @@ class UploadTicket {
 
   bool get cancelled => _failure is UploadCancelled;
 
-  /// 0–1 once the sizes are known; 0 before.
-  double get progress => total == 0 ? 0 : math.min(1, sent / total);
+  /// Set by a download: closes its request at once.
+  void Function()? onCancel;
 
-  void cancel() => _fail(const UploadCancelled());
+  /// Set while a video is shrunk first: that is the first half of the ring.
+  double? _prepared;
+
+  /// Shrinking is [part] (0–1) done; says so once per percent.
+  void prepared(double part) {
+    final before = (progress * 100).floor();
+    // A second try at a smaller size starts over; the ring waits for it.
+    _prepared = math.max(_prepared ?? 0, math.min(1, part));
+    if ((progress * 100).floor() != before) _onProgress();
+  }
+
+  /// 0–1 once the sizes are known; 0 before.
+  double get progress {
+    final up = total == 0 ? 0.0 : math.min(1.0, sent / total);
+    final first = _prepared;
+    return first == null ? up : (first + up) / 2;
+  }
+
+  void cancel() {
+    _fail(const UploadCancelled());
+    onCancel?.call();
+  }
+
+  /// A download's bytes as they come in; says so once per percent.
+  void count(int bytes) {
+    final before = (progress * 100).floor();
+    sent += bytes;
+    if ((progress * 100).floor() != before) _onProgress();
+  }
 
   void _fail(Object error) {
     _failure ??= error;
@@ -89,6 +117,11 @@ class UploadTracker {
 
   UploadTicket? ticket(String localId) => _tickets[localId];
 
+  Iterable<UploadTicket> get running => _tickets.values;
+
+  /// Every change of every ticket: its id and progress, null = ended.
+  Stream<(String, double?)> get events => _events.stream;
+
   /// Null when an upload for [localId] is already running.
   UploadTicket? start(String localId) {
     if (_tickets.containsKey(localId)) return null;
@@ -123,3 +156,6 @@ class UploadTracker {
 }
 
 final uploadTracker = UploadTracker();
+
+/// Running downloads of full files, keyed by blob id.
+final downloadTracker = UploadTracker();

@@ -1,7 +1,9 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 
+import '../theme/app_type.dart';
 import '../theme/tokens.dart';
 
 /// Registry R19: the ONLY way to open a bottom sheet (grep-gated). The
@@ -10,45 +12,112 @@ Future<T?> showAppSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool useRootNavigator = false,
-  Duration? exit,
 }) {
-  return showModalBottomSheet<T>(
-    context: context,
-    useRootNavigator: useRootNavigator,
-    isScrollControlled: true,
-    useSafeArea: true,
-    showDragHandle: false,
-    backgroundColor: context.t.surface,
-    barrierColor: WarmPopTokens.scrim,
-    // Motion B4; L7: under reduced motion no slide, a 150 ms fade instead.
-    sheetAnimationStyle: sheetMotion(context, exit: exit),
-    builder: MediaQuery.disableAnimationsOf(context)
-        ? (ctx) => TweenAnimationBuilder<double>(
-            tween: Tween(begin: 0, end: 1),
-            duration: WarmPopTokens.motionFast,
-            builder: (_, o, child) => FadeTransition(
-              opacity: AlwaysStoppedAnimation(o),
-              child: child,
+  final reduced = MediaQuery.disableAnimationsOf(context);
+  final navigator = Navigator.of(context, rootNavigator: useRootNavigator);
+  final words = MaterialLocalizations.of(context);
+  return navigator.push(
+    _SheetRoute<T>(
+      springs: !reduced,
+      capturedThemes: InheritedTheme.capture(
+        from: context,
+        to: navigator.context,
+      ),
+      barrierLabel: words.scrimLabel,
+      barrierOnTapHint: words.scrimOnTapHint(words.bottomSheetLabel),
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: false,
+      backgroundColor: context.t.surface,
+      modalBarrierColor: WarmPopTokens.scrim,
+      sheetAnimationStyle: sheetMotion(context),
+      builder: !reduced
+          ? builder
+          // L7: no slide, a 150 ms fade instead.
+          : (ctx) => TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: 1),
+              duration: WarmPopTokens.motionFast,
+              builder: (_, o, child) => FadeTransition(
+                opacity: AlwaysStoppedAnimation(o),
+                child: child,
+              ),
+              child: builder(ctx),
             ),
-            child: builder(ctx),
-          )
-        : builder,
+    ),
   );
 }
 
-/// Motion B4: enter [WarmPopTokens.motionBase] on curveEnter, exit 190 ms
-/// on curveExit. Reduced motion: no slide (decision 8); the sheet's
-/// content fades in over 150 ms instead (L7).
-AnimationStyle sheetMotion(BuildContext context, {Duration? exit}) =>
+/// What `showModalBottomSheet` pushes, on [_SheetSprings]. That function only
+/// takes a controller the caller must dispose of; here the route owns it.
+class _SheetRoute<T> extends ModalBottomSheetRoute<T> {
+  _SheetRoute({
+    required this.springs,
+    required super.builder,
+    required super.isScrollControlled,
+    super.capturedThemes,
+    super.barrierLabel,
+    super.barrierOnTapHint,
+    super.useSafeArea,
+    super.showDragHandle,
+    super.backgroundColor,
+    super.modalBarrierColor,
+    super.sheetAnimationStyle,
+  });
+
+  final bool springs;
+
+  @override
+  late final AnimationController? transitionAnimationController = springs
+      ? _SheetSprings(vsync: navigator!)
+      : null;
+
+  @override
+  AnimationController createAnimationController() {
+    final controller = super.createAnimationController();
+    willDisposeAnimationController = true;
+    return controller;
+  }
+}
+
+/// The spring is the curve (wave 6). Reduced motion: no slide (decision 8).
+AnimationStyle sheetMotion(BuildContext context) =>
     MediaQuery.disableAnimationsOf(context)
     ? AnimationStyle.noAnimation
-    : AnimationStyle(
-        duration: WarmPopTokens.motionBase,
-        reverseDuration: exit ?? WarmPopTokens.motionExit,
-        curve: WarmPopTokens.curveEnter,
-        // Flipped: the exit accelerates away in real time (L3).
-        reverseCurve: WarmPopTokens.curveExit.flipped,
+    : const AnimationStyle(
+        curve: Curves.linear, // motion-allow: the spring is the curve
+        reverseCurve: Curves.linear, // motion-allow: the spring is the curve
       );
+
+/// A sheet moves on the page springs: it can be caught while it opens, and a
+/// flick hands its speed on.
+class _SheetSprings extends AnimationController {
+  _SheetSprings({required super.vsync})
+    : super(duration: WarmPopTokens.springPage.duration);
+
+  SpringSimulation _to(double end, double speed) => SpringSimulation(
+    end == 1 ? WarmPopTokens.springPage : WarmPopTokens.springOut,
+    value,
+    end,
+    speed,
+    tolerance: const Tolerance(distance: .001, velocity: .02),
+    snapToEnd: true,
+  );
+
+  @override
+  TickerFuture forward({double? from}) => animateWith(_to(1, velocity));
+
+  @override
+  TickerFuture reverse({double? from}) => animateBackWith(_to(0, velocity));
+
+  @override
+  TickerFuture fling({
+    double velocity = 1,
+    SpringDescription? springDescription,
+    AnimationBehavior? animationBehavior,
+  }) => velocity < 0
+      ? animateBackWith(_to(0, velocity))
+      : animateWith(_to(1, velocity));
+}
 
 /// Registry R19: handle, optional title (+ action), optional header, then
 /// the body. Pass [children] (the chrome scrolls them) or [body] (a
@@ -106,8 +175,8 @@ class AppSheetChrome extends StatelessWidget {
                 child: Text(
                   title!,
                   style: TextStyle(
-                    fontSize: 20,
-                    height: 26 / 20,
+                    fontSize: AppType.title3,
+                    height: 26 / AppType.title3,
                     fontWeight: FontWeight.w700,
                     color: t.ink,
                   ),
@@ -203,14 +272,14 @@ class SheetActionRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = context.t;
-    final caption = TextStyle(fontSize: 13, height: 18 / 13, color: t.inkSoft);
+    final caption = TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft);
     final iconWidget =
         Icon(icon, size: 24, color: destructive ? t.error : t.inkSoft);
     final labelText = Text(
       label,
       style: TextStyle(
-        fontSize: 15,
-        height: 22 / 15,
+        fontSize: AppType.body,
+        height: 22 / AppType.body,
         fontWeight: FontWeight.w600,
         color: t.ink,
       ),
@@ -226,6 +295,9 @@ class SheetActionRow extends StatelessWidget {
       title = Opacity(
         opacity: 0.38,
         child: Row(
+          crossAxisAlignment: subtitle == null
+              ? CrossAxisAlignment.center
+              : CrossAxisAlignment.start,
           children: [
             iconWidget,
             const SizedBox(width: 16),
@@ -280,6 +352,8 @@ class SheetActionRow extends StatelessWidget {
       onTap: enabled ? onTap : null,
       enabled: enabled,
       minTileHeight: 52,
+      // C24: lines that wrap leave the icon beside the first ones.
+      titleAlignment: ListTileTitleAlignment.titleHeight,
       contentPadding: EdgeInsets.zero,
       autofocus: autofocus,
     );

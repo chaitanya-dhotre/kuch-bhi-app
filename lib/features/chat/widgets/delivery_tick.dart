@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/busy_spinner.dart';
 
@@ -18,19 +19,19 @@ class DeliveryTick extends StatelessWidget {
     // Motion C4: a status change cross-fades over motionFast, no bounce.
     final Widget icon = switch (normalizedStatus) {
       'sending' => BusySpinner(size: size, strokeWidth: 2, color: t.inkFaint),
-      'sent' => Icon(Icons.check, size: size, color: t.inkSoft),
+      'sent' => Icon(AppIcons.check, size: size, color: t.inkSoft),
       // D-12: delivered at full inkSoft; read in a per-theme blue.
-      'delivered' => Icon(Icons.done_all, size: size, color: t.inkSoft),
+      'delivered' => Icon(AppIcons.delivered, size: size, color: t.inkSoft),
       'read' => Icon(
-        Icons.done_all,
+        AppIcons.delivered,
         size: size,
         color: Theme.of(context).brightness == Brightness.dark
             ? WarmPopTokens.readTickDark
             : WarmPopTokens.readTick,
       ),
-      'failed' => Icon(Icons.warning_amber_rounded, size: size, color: t.error),
-      'queued' => Icon(Icons.schedule, size: size, color: t.inkFaint),
-      _ => Icon(Icons.schedule, size: size, color: t.inkFaint),
+      'failed' => Icon(AppIcons.warning, size: size, color: t.error),
+      'queued' => Icon(AppIcons.waiting, size: size, color: t.inkFaint),
+      _ => Icon(AppIcons.waiting, size: size, color: t.inkFaint),
     };
     return AnimatedSwitcher(
       duration: motionOf(context, WarmPopTokens.motionFast),

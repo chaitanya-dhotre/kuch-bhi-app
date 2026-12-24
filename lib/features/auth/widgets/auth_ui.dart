@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/constants/app_constants.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../chat/message_offline_policy.dart';
@@ -22,8 +24,8 @@ class AuthTitle extends StatelessWidget {
           text,
           textAlign: align,
           style: TextStyle(
-            fontSize: 24,
-            height: 30 / 24,
+            fontSize: AppType.title1,
+            height: 34 / AppType.title1,
             fontWeight: FontWeight.w700,
             color: context.t.ink,
           ),
@@ -33,7 +35,7 @@ class AuthTitle extends StatelessWidget {
 
 /// A3: body 15/22 inkSoft.
 TextStyle authBodyStyle(BuildContext context) =>
-    TextStyle(fontSize: 15, height: 22 / 15, color: context.t.inkSoft);
+    TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: context.t.inkSoft);
 
 /// G5: a network action offline gets exactly one 38% dim (the caller also
 /// disables it).
@@ -58,7 +60,7 @@ class OfflineActionHint extends StatelessWidget {
           kOfflineActionHint,
           textAlign: TextAlign.center,
           style: TextStyle(
-              fontSize: 13, height: 18 / 13, color: context.t.inkSoft),
+              fontSize: AppType.footnote, height: 18 / AppType.footnote, color: context.t.inkSoft),
         ),
       );
 }
@@ -106,7 +108,7 @@ class PasswordToggle extends StatelessWidget {
   Widget build(BuildContext context) => IconButton(
         tooltip: obscured ? 'Show $noun' : 'Hide $noun',
         icon: Icon(
-          obscured ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+          obscured ? AppIcons.show : AppIcons.hide,
           color: context.t.inkSoft,
         ),
         onPressed: onPressed,
@@ -123,7 +125,7 @@ class SignUpConsentLine extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = context.t;
-    final style = TextStyle(fontSize: 13, height: 18 / 13, color: t.inkSoft);
+    final style = TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft);
     return Text.rich(
       TextSpan(style: style, children: [
         const TextSpan(text: lead),

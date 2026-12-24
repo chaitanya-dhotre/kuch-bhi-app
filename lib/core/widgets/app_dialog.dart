@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../theme/app_type.dart';
 import '../theme/tokens.dart';
 import 'app_button.dart';
-import 'page_app_bar.dart';
+import 'floating.dart';
 
 /// Motion B4: enter 250 ms on curveEnter, exit 190 ms on curveExit; the
 /// 45 % scrim comes from the theme. Reduced motion: a 150 ms fade (L7).
@@ -45,7 +46,7 @@ Future<bool> showConfirmDialog({
         title: Text(title, style: pageTitleStyle(ctx)),
         content: Text(
           body,
-          style: TextStyle(fontSize: 15, height: 22 / 15, color: t.ink),
+          style: TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: t.ink),
         ),
         actions: [
           AppButton(

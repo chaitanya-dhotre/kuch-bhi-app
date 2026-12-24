@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_dialog.dart';
 import '../../../core/widgets/app_toast.dart';
@@ -41,7 +42,7 @@ Future<void> showDisappearingDialog(
     animationStyle: dialogMotion(context),
     builder: (_) => StatefulBuilder(
       builder: (dialogContext, setDialogState) => AlertDialog(
-        title: const Text('Disappearing Messages'),
+        title: const Text('Disappearing messages'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -57,7 +58,7 @@ Future<void> showDisappearingDialog(
                 trailing: selectedDuration == opt.$2
                     // C11: the tick rides `ink` explicitly — the dialog's
                     // IconTheme would otherwise fall back to black87.
-                    ? Icon(Icons.check, color: dialogContext.t.ink)
+                    ? Icon(AppIcons.check, color: dialogContext.t.ink)
                     : null,
                 onTap: () async {
                   setDialogState(() => selectedDuration = opt.$2);

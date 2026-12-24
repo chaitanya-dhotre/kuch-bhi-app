@@ -61,6 +61,34 @@ class MediaBlobDao extends DatabaseAccessor<AppDatabase>
         ),
       );
 
+  /// Every stored path starting with [from] now starts with [to].
+  Future<void> movePaths(String from, String to) => customUpdate(
+        'UPDATE media_blob_table '
+        'SET local_path = ?2 || substr(local_path, length(?1) + 1) '
+        'WHERE substr(local_path, 1, length(?1)) = ?1',
+        variables: [Variable.withString(from), Variable.withString(to)],
+        updates: {mediaBlobTable},
+      );
+
+  /// How many rows point into [folder]: chats still waiting for one source.
+  Future<int> countUnder(String folder) async {
+    final row = await customSelect(
+      'SELECT COUNT(*) AS n FROM media_blob_table '
+      'WHERE substr(local_path, 1, length(?1)) = ?1',
+      variables: [Variable.withString('$folder/')],
+    ).getSingle();
+    return row.read<int>('n');
+  }
+
+  /// Own media still to be shrunk or uploaded, failed ones left out. Live.
+  Stream<int> watchUnsentCount() => customSelect(
+        'SELECT COUNT(*) AS n FROM media_blob_table b '
+        'JOIN messages_table m ON m.local_id = b.message_id '
+        "WHERE b.upload_pending = 1 AND b.blob_id = b.message_id || '_f' "
+        "AND m.status != 'failed' AND m.is_deleted_for_everyone = 0",
+        readsFrom: {mediaBlobTable, attachedDatabase.messagesTable},
+      ).watchSingle().map((row) => row.read<int>('n')).distinct();
+
   /// Writes a whole row (insert or replace) — `registerLocal`'s ready row.
   Future<void> upsert(MediaBlobTableCompanion row) =>
       into(mediaBlobTable).insertOnConflictUpdate(row);

@@ -5,9 +5,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../providers/auth_provider.dart';
 import '../widgets/auth_ui.dart';
@@ -124,78 +125,81 @@ class _ConfirmEmailScreenState extends ConsumerState<ConfirmEmailScreen> {
     final t = context.t;
     final online = ref.watch(isOnlineProvider).valueOrNull ?? true;
     final body = authBodyStyle(context);
-    final small = TextStyle(fontSize: 13, height: 18 / 13, color: t.inkSoft);
+    final small = TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft);
     final slot = !online
         ? kEmailOfflineCopy
         : _message ?? (_cooldown > 0 ? resendCountdown(_cooldown) : null);
 
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: pageAppBar(context, 'Confirm your email'),
-      body: SafeArea(
-        top: false,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(kAuthGutter, 8, kAuthGutter, 32),
-          children: [
-            Text.rich(
-              widget.args.hasEmail
-                  ? TextSpan(children: [
-                      const TextSpan(text: 'We sent a link to '),
-                      TextSpan(
-                          text: widget.args.identity,
-                          style: TextStyle(
-                              color: t.ink, fontWeight: FontWeight.w600)),
-                      const TextSpan(text: '. Open it, then come back here.'),
-                    ])
-                  : const TextSpan(
-                      text: 'Open the link we sent to your email, then come '
-                          'back here.'),
-              style: body,
-            ),
-            const SizedBox(height: 8),
-            Text("Can't find it? Look in Spam or Promotions.", style: small),
-            const SizedBox(height: 24),
-            OfflineDim(
-              online: online,
-              child: AppButton(
-                key: const ValueKey('confirm-email-done'),
-                expanded: true,
-                busy: _busy,
-                onPressed: online && !_busy ? _confirm : null,
-                child: const Text("I've confirmed it"),
+      body: FloatingPage(
+        title: 'Confirm your email',
+        child: SafeArea(
+          top: false,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(kAuthGutter, 8, kAuthGutter, 32),
+            children: [
+              const TopRoom(),
+              Text.rich(
+                widget.args.hasEmail
+                    ? TextSpan(children: [
+                        const TextSpan(text: 'We sent a link to '),
+                        TextSpan(
+                            text: widget.args.identity,
+                            style: TextStyle(
+                                color: t.ink, fontWeight: FontWeight.w600)),
+                        const TextSpan(text: '. Open it, then come back here.'),
+                      ])
+                    : const TextSpan(
+                        text: 'Open the link we sent to your email, then come '
+                            'back here.'),
+                style: body,
               ),
-            ),
-            // A1: the fixed message slot (two lines kept).
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 44),
-              child: Padding(
-                padding: const EdgeInsets.only(top: 6),
-                child: slot == null
-                    ? null
-                    : Semantics(
-                        liveRegion: true,
-                        child: Text(slot,
-                            key: const ValueKey('confirm-email-slot'),
-                            textAlign: TextAlign.center,
-                            style: small),
-                      ),
+              const SizedBox(height: 8),
+              Text("Can't find it? Look in Spam or Promotions.", style: small),
+              const SizedBox(height: 24),
+              OfflineDim(
+                online: online,
+                child: AppButton(
+                  key: const ValueKey('confirm-email-done'),
+                  expanded: true,
+                  busy: _busy,
+                  onPressed: online && !_busy ? _confirm : null,
+                  child: const Text("I've confirmed it"),
+                ),
               ),
-            ),
-            AppButton(
-              key: const ValueKey('confirm-email-resend'),
-              variant: AppButtonVariant.text,
-              busy: _sending,
-              onPressed: online && !_sending && _cooldown == 0 ? _resend : null,
-              child: const Text('Send the link again'),
-            ),
-            const SizedBox(height: 8),
-            AppButton(
-              key: const ValueKey('confirm-email-different'),
-              variant: AppButtonVariant.text,
-              onPressed: _busy ? null : _back,
-              child: const Text('Use a different email'),
-            ),
-          ],
+              // A1: the fixed message slot (two lines kept).
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: slot == null
+                      ? null
+                      : Semantics(
+                          liveRegion: true,
+                          child: Text(slot,
+                              key: const ValueKey('confirm-email-slot'),
+                              textAlign: TextAlign.center,
+                              style: small),
+                        ),
+                ),
+              ),
+              AppButton(
+                key: const ValueKey('confirm-email-resend'),
+                variant: AppButtonVariant.text,
+                busy: _sending,
+                onPressed: online && !_sending && _cooldown == 0 ? _resend : null,
+                child: const Text('Send the link again'),
+              ),
+              const SizedBox(height: 8),
+              AppButton(
+                key: const ValueKey('confirm-email-different'),
+                variant: AppButtonVariant.text,
+                onPressed: _busy ? null : _back,
+                child: const Text('Use a different email'),
+              ),
+            ],
+          ),
         ),
       ),
     );

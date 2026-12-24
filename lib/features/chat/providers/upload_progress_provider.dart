@@ -1,10 +1,14 @@
+import 'dart:convert';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/constants/app_strings.dart' show noSpaceText;
 import '../../../core/utils/op_id.dart';
 import '../../../data/local/database/app_database.dart' show appDatabaseProvider;
 import '../../../domain/entities/message.dart';
 import '../../../infrastructure/media/media_blob_store.dart' show mediaBlobId;
 import '../../../services/upload_progress.dart';
+import '../message_offline_policy.dart' show kUploadTooBig;
 
 
 /// Upload progress (0–1) of an own media message by localId; null when no
@@ -24,6 +28,22 @@ final uploadPendingProvider = StreamProvider.autoDispose.family<bool, String>(
       .mediaBlobDao
       .watchById(mediaBlobId(localId, thumb: false))
       .map((row) => row?.uploadPending ?? false),
+);
+
+/// Why an own photo or video could not be made ready (wave 4), or null.
+final sendProblemProvider = StreamProvider.autoDispose.family<String?, String>(
+  (ref, localId) => ref
+      .read(appDatabaseProvider)
+      .mediaBlobDao
+      .watchById(mediaBlobId(localId, thumb: false))
+      .map((row) {
+        final meta = jsonDecode(row?.meta ?? '{}') as Map<String, dynamic>;
+        return switch (meta['problem']) {
+          'too_big' => kUploadTooBig,
+          'no_space' => noSpaceText(meta['missing'] as int? ?? 0),
+          _ => null,
+        };
+      }),
 );
 
 /// What a photo/video/voice/document bubble draws from (media-send B3): the

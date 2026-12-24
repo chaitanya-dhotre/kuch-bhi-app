@@ -8,6 +8,8 @@ import 'package:intl/intl.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/page_motion.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/media_utils.dart';
 import '../../../core/widgets/app_button.dart';
@@ -16,17 +18,28 @@ import '../../../infrastructure/offline/connectivity_signal.dart';
 import '../../../services/media_upload_service.dart';
 import '../../chat/message_offline_policy.dart';
 import '../../chat/providers/chat_provider.dart';
-import '../../chat/widgets/expiry_badge.dart';
+import '../../chat/widgets/media_download.dart';
+import '../../chat/widgets/media_hero.dart';
+import '../providers/media_downloads_provider.dart';
 import '../providers/media_viewer_providers.dart';
 
-enum _View { loading, loaded, loadFailed, expired, cantDecrypt, playFailed }
+enum _View {
+  loading,
+  loaded,
+  loadFailed,
+  expired,
+  cantDecrypt,
+  failedCheck,
+  playFailed,
+}
 
 /// 12.5 E5: one item of the pager. Owns the zoom layer, its clamp, double-tap,
 /// the video controller and loading / error states. The shell
 /// (`MediaViewerScreen`) owns system UI, chrome, the pager and Save / Share.
 ///
 /// Only the [active] (current) page reads the full file; a neighbour shows
-/// its thumbnail with the not-downloaded disc until it becomes current (E9).
+/// its thumbnail, blurred when its file isn't on the phone, until it becomes
+/// current and loads (E9, C9a).
 class MediaViewerPage extends ConsumerStatefulWidget {
   const MediaViewerPage({
     super.key,
@@ -45,13 +58,22 @@ class MediaViewerPage extends ConsumerStatefulWidget {
     required this.onPausePressed,
     required this.onPlayPressed,
     required this.onFileChanged,
+    required this.bars,
     this.heroTag,
     this.thumbPath,
+    this.pad = EdgeInsets.zero,
     this.bottomInset = 0,
   });
 
-  /// D-10: the shell's Reply / Forward bar height (with the safe area); the
-  /// video scrubber sits above it.
+  /// How visible anything over the media is: it goes while the page opens,
+  /// closes or is dragged.
+  final Animation<double> bars;
+
+  /// The system bars' room, the same while they are hidden.
+  final EdgeInsets pad;
+
+  /// D-10: the shell's Reply / Forward bar height (with [pad]); the video
+  /// scrubber sits above it.
   final double bottomInset;
 
   final String conversationId;
@@ -67,8 +89,9 @@ class MediaViewerPage extends ConsumerStatefulWidget {
   final bool chromeShown;
 
   final VoidCallback onTap;
-  final void Function(double dy) onDragUpdate;
-  final void Function(DragEndDetails details) onDragEnd;
+  /// Null while two fingers are on the photo.
+  final void Function(double dy)? onDragUpdate;
+  final void Function(DragEndDetails details)? onDragEnd;
   final ValueChanged<bool> onZoomChanged;
   final ValueChanged<bool> onVideoPlayingChanged;
   final VoidCallback onPausePressed;
@@ -107,12 +130,27 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
   VideoPlayerController? _video;
   bool _videoFailed = false;
 
+  /// The page is open. The full photo and the player wait for it: decoding
+  /// one or starting the other costs frames in the middle of the flight.
+  bool _arrived = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _zoom.addListener(_onZoom);
     _zoomAnim.addListener(() => _zoom.value = _zoomTween!.value);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _awaitArrival());
+  }
+
+  Future<void> _awaitArrival() async {
+    if (!mounted) return;
+    await pageArrived(context);
+    if (!mounted) return;
+    // Closed again on the way in.
+    if (ModalRoute.of(context)?.animation?.isCompleted == false) return;
+    setState(() => _arrived = true);
+    if (widget.active) _startVideo();
   }
 
   @override
@@ -157,13 +195,16 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
         ref.invalidate(mediaFileProvider(_full));
       }
     }
-    if (_isVideo) {
-      _videoSub = ref.listenManual(mediaFileProvider(_full), (_, next) {
-        final file = next.valueOrNull;
-        if (next.isLoading || file == null || _video != null) return;
-        if (!isExpired(file.expiresAt)) _initVideo(file.file);
-      }, fireImmediately: true);
-    }
+    _startVideo();
+  }
+
+  void _startVideo() {
+    if (!_isVideo || !_arrived || _videoSub != null) return;
+    _videoSub = ref.listenManual(mediaFileProvider(_full), (_, next) {
+      final file = next.valueOrNull;
+      if (next.isLoading || file == null || _video != null) return;
+      _initVideo(file.file);
+    }, fireImmediately: true);
   }
 
   /// E8: leaving the page pauses and disposes its controller; the full file
@@ -296,17 +337,21 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
     // provider's 45s wait for a media row that will never help.
     final status = ref.watch(mediaBlobStatusProvider(_full));
     final dead = switch (status.valueOrNull) {
-      MediaBlobStatus.expired => _View.expired,
+      MediaBlobStatus.expired || MediaBlobStatus.deadLink => _View.expired,
       MediaBlobStatus.cantDecrypt => _View.cantDecrypt,
+      MediaBlobStatus.failedCheck => _View.failedCheck,
       _ => null,
     };
     if (load.isLoading) return dead ?? _View.loading;
     final file = load.valueOrNull;
+    // C10: a file that loaded is on the phone, so it shows whatever its date.
     if (file == null) {
       if (status.isLoading) return _View.loading;
-      return dead ?? _View.loadFailed;
+      return dead ??
+          (isPastRetention(widget.mediaType, widget.timestamp)
+              ? _View.expired
+              : _View.loadFailed);
     }
-    if (isExpired(file.expiresAt)) return _View.expired;
     if (_decodeFailed) return _View.loadFailed;
     if (_videoFailed) return _View.playFailed;
     return _View.loaded;
@@ -345,31 +390,78 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
     });
   }
 
-  /// E9: a neighbour is its thumbnail with the not-downloaded disc; it reads
-  /// no file until it is current.
+  /// E9: a neighbour is its thumbnail; it reads no file until it is current.
   Widget _idle(BuildContext context) {
     final thumb = widget.thumbPath;
+    final full = watchFullMedia(ref, _full);
     return Semantics(
       image: true,
       label: _isVideo ? kMediaRowVideoLabel : kMediaRowPhotoLabel,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (thumb != null)
-            Image.file(
-              File(thumb),
-              fit: BoxFit.contain,
-              errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-            ),
-          const Center(child: MediaDisc(icon: Icons.download_rounded)),
+          if (thumb != null && !full.asking)
+            _poster(thumb, hidden: full.missing),
+          if (full.missing && full.ended == MediaBlobStatus.other)
+            const _ViewerRing(progress: 0),
         ],
       ),
     );
   }
 
+  /// [sharp]: the photo as the bubble draws it, there from the first frame.
+  Widget _poster(
+    String thumb, {
+    required bool hidden,
+    File? sharp,
+    double aspect = 4 / 3,
+  }) =>
+      MediaReveal(
+        preview: File(thumb),
+        hidden: hidden,
+        sharp: sharp == null || _isVideo
+            ? null
+            : photoAt(context, sharp, bubblePhotoWidth(context, aspect)),
+        broken: const SizedBox.shrink(),
+        fit: BoxFit.contain,
+      );
+
+  static double? _aspectOf(LocalMediaFile? file) {
+    final w = file?.width ?? 0, h = file?.height ?? 0;
+    return w > 0 && h > 0 ? w / h : null;
+  }
+
+  // The preview's own shape, for media that was sent without its size. The
+  // tile is showing that picture, so it is known in this very frame.
+  String? _measured;
+  double? _previewAspect;
+
+  double? _aspectOfPreview(String? thumb) {
+    if (thumb == null || thumb == _measured) return _previewAspect;
+    _measured = thumb;
+    _previewAspect = null;
+    final stream = FileImage(
+      File(thumb),
+    ).resolve(createLocalImageConfiguration(context));
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener((info, sync) {
+      final aspect = info.image.width / info.image.height;
+      info.dispose();
+      stream.removeListener(listener);
+      if (sync) {
+        _previewAspect = aspect;
+      } else if (mounted) {
+        setState(() => _previewAspect = aspect);
+      }
+    }, onError: (_, _) => stream.removeListener(listener));
+    stream.addListener(listener);
+    return _previewAspect;
+  }
+
   Widget _build(
       BuildContext context, _View view, LocalMediaFile? file, bool online) {
     final still = MediaQuery.disableAnimationsOf(context);
+    final drag = _zoomed ? null : widget.onDragUpdate;
     final video = _video;
     final playing = video != null && video.value.isInitialized;
     final busy = view == _View.loading ||
@@ -382,8 +474,7 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
           ? null
           : (d) => _doubleTapAt = d.localPosition,
       onDoubleTap: _isVideo || file == null ? null : _onDoubleTap,
-      onVerticalDragUpdate:
-          _zoomed ? null : (d) => widget.onDragUpdate(d.delta.dy),
+      onVerticalDragUpdate: drag == null ? null : (d) => drag(d.delta.dy),
       onVerticalDragEnd: _zoomed ? null : widget.onDragEnd,
       child: Stack(
         fit: StackFit.expand,
@@ -391,12 +482,20 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
           view == _View.loading || view == _View.loaded
               ? _media(context, file, still)
               : _block(context, view, online),
-          if (busy) _busy(context, online || view != _View.loading),
+          if (busy)
+            FadeTransition(
+              opacity: widget.bars,
+              child: _busy(context, online || view != _View.loading),
+            ),
           if (playing && view == _View.loaded)
-            _chromeLayer(
-              widget.chromeShown || MediaQuery.accessibleNavigationOf(context),
-              still,
-              _videoControls(context, video),
+            FadeTransition(
+              opacity: widget.bars,
+              child: _chromeLayer(
+                widget.chromeShown ||
+                    MediaQuery.accessibleNavigationOf(context),
+                still,
+                _videoControls(context, video),
+              ),
             ),
         ],
       ),
@@ -404,7 +503,7 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
   }
 
   String get _date =>
-      DateFormat('MMM d, yyyy · HH:mm').format(widget.timestamp.toLocal());
+      DateFormat('d MMM y · HH:mm').format(widget.timestamp.toLocal());
 
   Widget _chromeLayer(bool shown, bool still, Widget child) => AnimatedOpacity(
         opacity: shown ? 1 : 0,
@@ -417,23 +516,34 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
 
   Widget _media(BuildContext context, LocalMediaFile? file, bool still) {
     final kind = _isVideo ? kMediaRowVideoLabel : kMediaRowPhotoLabel;
-    Widget? poster = widget.thumbPath == null
-        ? null
-        : Image.file(
-            File(widget.thumbPath!),
-            fit: BoxFit.contain,
-            errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-          );
-    // G1/G2: the thumbnail flies; no Hero at all under reduced motion.
-    if (poster != null && widget.heroTag != null && !still) {
-      poster = Hero(tag: widget.heroTag!, child: poster);
-    }
+    final full = watchFullMedia(ref, _full);
+    final small = ref
+        .watch(
+          mediaFileProvider(
+            MediaRef(widget.conversationId, widget.serverId, thumb: true),
+          ),
+        )
+        .valueOrNull;
+    final thumb = widget.thumbPath ?? small?.file.path;
     final video = _video;
+    final playing = video != null && video.value.isInitialized;
+    // A video's own file can say its sides the wrong way round.
+    final aspect =
+        (_isVideo ? null : _aspectOf(file)) ??
+        _aspectOf(small) ??
+        _aspectOfPreview(thumb) ??
+        (playing ? video.value.aspectRatio : null);
     Widget media = Stack(
       fit: StackFit.expand,
       children: [
-        if (poster != null) poster,
-        if (file != null && !_isVideo)
+        if (thumb != null)
+          _poster(
+            thumb,
+            hidden: full.missing && file == null,
+            sharp: full.file,
+            aspect: _aspectOf(small) ?? 4 / 3, // as the bubble has it
+          ),
+        if (file != null && !_isVideo && _arrived)
           Image.file(
             file.file,
             fit: BoxFit.contain,
@@ -459,7 +569,7 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
               return const SizedBox.shrink();
             },
           ),
-        if (file != null && video != null && video.value.isInitialized)
+        if (file != null && playing)
           Center(
             child: AspectRatio(
               aspectRatio: video.value.aspectRatio,
@@ -468,31 +578,49 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
           ),
       ],
     );
-    if (!_isVideo) {
-      final content = media;
-      final w = file?.width?.toDouble() ?? 0;
-      final h = file?.height?.toDouble() ?? 0;
-      media = LayoutBuilder(builder: (context, box) {
+    // G1/G2: it flies to and from its tile; not under reduced motion.
+    if (widget.heroTag != null && !still && (thumb != null || file != null)) {
+      media = MediaHero(
+        tag: widget.heroTag!,
+        over: playing
+            ? FittedBox(
+                fit: BoxFit.cover,
+                clipBehavior: Clip.hardEdge,
+                child: SizedBox(
+                  width: 100 * video.value.aspectRatio,
+                  height: 100,
+                  child: VideoPlayer(video),
+                ),
+              )
+            : null,
+        child: media,
+      );
+    }
+    final picture = media;
+    media = LayoutBuilder(
+      builder: (context, box) {
         _viewport = box.biggest;
-        // The photo is drawn contain-centred in the full-screen layer.
-        if (w > 0 && h > 0) {
-          final fit = math.min(box.maxWidth / w, box.maxHeight / h);
-          _photoRect = Rect.fromCenter(
-            center: box.biggest.center(Offset.zero),
-            width: w * fit,
-            height: h * fit,
-          );
-        } else {
-          _photoRect = null;
-        }
+        // The zoom layer fills the screen; the picture is centred in it, in a
+        // box of exactly its own shape.
+        final fit = aspect == null
+            ? null
+            : math.min(box.maxWidth, box.maxHeight * aspect);
+        final size = fit == null ? null : Size(fit, fit / aspect!);
+        _photoRect = size == null
+            ? null
+            : Alignment.center.inscribe(size, Offset.zero & box.biggest);
+        final layer = size == null
+            ? picture
+            : Center(child: SizedBox.fromSize(size: size, child: picture));
+        if (_isVideo) return layer;
         return InteractiveViewer(
           transformationController: _zoom,
           minScale: 1,
           maxScale: 4,
-          child: content,
+          child: layer,
         );
-      });
-    }
+      },
+    );
     return Semantics(
       container: true,
       image: true,
@@ -507,6 +635,12 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
 
   Widget _busy(BuildContext context, bool online) {
     final t = context.t;
+    final download = ref.watch(
+      mediaDownloadsProvider.select((m) => m[_full.blobId]),
+    );
+    if (download != null && !download.failed && online) {
+      return _ViewerRing(progress: download.progress);
+    }
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -548,10 +682,42 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
     final t = context.t;
     final noun = _isVideo ? 'video' : 'photo';
     final (icon, copy, retry) = switch (view) {
-      _View.expired => (Icons.timer_off_outlined, 'This $noun has expired.', false),
-      _View.cantDecrypt => (Icons.lock_outline, "Can't decrypt", false),
-      _View.playFailed => (Icons.error_outline, "Couldn't play this video.", true),
-      _ => (Icons.error_outline, "Couldn't load this $noun.", true),
+      _View.expired => (
+        _isVideo
+            ? AppIcons.videoGone
+            : AppIcons.photoGone,
+        mediaGoneWhyCopy(
+          _isVideo ? kMediaRowVideoLabel : kMediaRowPhotoLabel,
+          sentAt: widget.timestamp,
+          // The small preview's record holds the date; the file never came.
+          expiresAt: ref
+              .watch(
+                mediaFileProvider(
+                  MediaRef(
+                    widget.conversationId,
+                    widget.serverId,
+                    thumb: true,
+                  ),
+                ),
+              )
+              .valueOrNull
+              ?.expiresAt,
+        ),
+        false,
+      ),
+      // Room here for the reason too, so there is nothing to tap.
+      _View.cantDecrypt => (
+        AppIcons.lock,
+        '$kMediaCantOpenCopy.\n\n$kCantOpenWhyCopy',
+        false,
+      ),
+      _View.failedCheck => (
+        AppIcons.lock,
+        '$kMediaCantOpenCopy.\n\n$kCouldNotCheckCopy.',
+        false,
+      ),
+      _View.playFailed => (AppIcons.error, "Couldn't play this video.", true),
+      _ => (AppIcons.error, "Couldn't load this $noun.", true),
     };
     // D3: only a fresh download needs the network.
     final dim = !online && view == _View.loadFailed && !_decodeFailed;
@@ -597,10 +763,10 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
     final t = context.t;
     final v = video.value;
     final (icon, label) = v.isCompleted
-        ? (Icons.replay, 'Play again')
+        ? (AppIcons.replay, 'Play again')
         : v.isPlaying
-            ? (Icons.pause, 'Pause')
-            : (Icons.play_arrow, 'Play');
+            ? (AppIcons.pause, 'Pause')
+            : (AppIcons.play, 'Play');
     final clock = _caption(context)
         ?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]);
     return Stack(
@@ -633,9 +799,11 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
           bottom: widget.bottomInset,
           child: ColoredBox(
             color: t.bg.withValues(alpha: .64),
-            child: SafeArea(
-              top: false,
-              bottom: widget.bottomInset == 0,
+            child: Padding(
+              padding: widget.pad.copyWith(
+                top: 0,
+                bottom: widget.bottomInset == 0 ? null : 0,
+              ),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Row(
@@ -669,4 +837,26 @@ class _MediaViewerPageState extends ConsumerState<MediaViewerPage>
       ],
     );
   }
+}
+
+/// A load in the viewer: the bubble's ring, bigger and with nothing to cancel.
+class _ViewerRing extends StatelessWidget {
+  const _ViewerRing({required this.progress});
+  final double progress;
+
+  @override
+  Widget build(BuildContext context) => Center(
+        child: Container(
+          width: 48,
+          height: 48,
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: context.t.bg.withValues(alpha: .6),
+            shape: BoxShape.circle,
+          ),
+          child: CustomPaint(
+            painter: MediaRingPainter(value: progress, cross: false),
+          ),
+        ),
+      );
 }

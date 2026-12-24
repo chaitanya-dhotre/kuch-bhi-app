@@ -14,6 +14,7 @@ import 'package:pocketbase/pocketbase.dart' show ClientException, PocketBase;
 
 import '../../core/constants/app_constants.dart';
 import '../../core/network/pocketbase_client.dart';
+import '../../core/utils/media_utils.dart';
 import '../../core/utils/session_epoch.dart';
 import '../../data/local/database/app_database.dart';
 import '../../data/local/database/content_key_store.dart' show MediaKey;
@@ -22,12 +23,23 @@ import '../../data/local/database/daos/messages_dao.dart';
 import '../../data/local/database/tables/media_blob_table.dart';
 import '../../services/encryption_service.dart';
 import '../../services/media_upload_service.dart';
+import '../../services/upload_progress.dart';
 
 /// Blob id for a media variant: `'<messageServerId>_f'` (full) or
 /// `'<messageServerId>_t'` (thumbnail) — the same identity the legacy
 /// `media_clear` cache prefix used (`'<serverId>_<f|t>_' + fileName`).
 String mediaBlobId(String serverId, {required bool thumb}) =>
     '$serverId${thumb ? '_t' : '_f'}';
+
+/// The decrypted copy [row] points at, when it is still on the phone. The
+/// state is not asked beyond `evicted`: a file already here goes through
+/// `downloading` each time it is read again (the pipeline's fast path).
+File? localBlobFile(MediaBlobTableData? row) {
+  final path = row == null || row.state == BlobState.evicted
+      ? null
+      : row.localPath;
+  return path != null && File(path).existsSync() ? File(path) : null;
+}
 
 /// How long a media network call may stay silent before it counts as offline.
 const _stallBound = Duration(seconds: 8);
@@ -69,19 +81,87 @@ LocalMediaFile _withMeta(File file, String? meta) {
   );
 }
 
+/// C9c: videos sent before 2026-12 carry their size on its side; the preview
+/// [m] is the right way up, so its message's size follows it.
+Future<LocalMediaFile?> _upright(LocalMediaFile? m) async {
+  final w = m?.width, h = m?.height;
+  if (m == null || w == null || h == null) return m;
+  final preview = await imageSizeOf(m.file);
+  if (preview == null) return m;
+  final size = uprightLike(preview, w, h);
+  if (size == (w, h)) return m;
+  return LocalMediaFile(
+    file: m.file,
+    width: size.$1,
+    height: size.$2,
+    durationSeconds: m.durationSeconds,
+    expiresAt: m.expiresAt,
+    mimeType: m.mimeType,
+    fileName: m.fileName,
+    fileSize: m.fileSize,
+  );
+}
+
+/// Decrypted media used to sit in Android's cache folder, which the phone
+/// empties when storage is low, and the server deletes its own copy after
+/// 30 to 60 days. This moves what is there into the app's own files. It runs
+/// before the first screen, so nothing reads a path while its file moves.
+///
+/// Rows change first, in one write, then each file is renamed. A kill in
+/// between leaves the old folder in place, so the next start ends the move.
+Future<void> moveMediaOutOfCache(MediaBlobDao dao) async {
+  try {
+    final from = Directory('${(await getTemporaryDirectory()).path}/media_clear');
+    if (!await from.exists()) return;
+    final to = Directory(
+        '${(await getApplicationSupportDirectory()).path}/media_clear');
+    await to.create(recursive: true);
+    final files = await from.list().toList();
+    await dao.movePaths('${from.path}/', '${to.path}/');
+    for (final file in files.whereType<File>()) {
+      final dest = '${to.path}/${p.basename(file.path)}';
+      try {
+        await file.rename(dest);
+      } on FileSystemException catch (e) {
+        debugPrint('[Media] move failed, kept in the cache: ${e.osError}');
+        if (await file.exists()) await dao.movePaths(dest, file.path);
+      }
+    }
+    // Refuses while a file is left behind: the next start tries it again.
+    await from.delete();
+  } catch (e) {
+    debugPrint('[Media] move out of the cache not finished: $e');
+  }
+}
+
 /// Logout: decrypted media must not outlive the session that opened it,
 /// and neither do files shared in from other apps (12.1 F3).
 Future<void> wipeMediaCache(
-    [Future<Directory> Function() cacheDir = getTemporaryDirectory]) async {
-  for (final name in ['media_clear', 'share_in']) {
+    [Future<Directory> Function() cacheDir = getTemporaryDirectory,
+    Future<Directory> Function() filesDir =
+        getApplicationSupportDirectory]) async {
+  for (final (parent, name) in [
+    (cacheDir, 'share_in'),
+    (cacheDir, 'media_clear'), // a file [moveMediaOutOfCache] couldn't move
+    (filesDir, 'media_clear'),
+    (filesDir, kPrepareDir),
+  ]) {
     try {
-      final dir = Directory('${(await cacheDir()).path}/$name');
+      final dir = Directory('${(await parent()).path}/$name');
       if (await dir.exists()) await dir.delete(recursive: true);
     } catch (e) {
       debugPrint('[Media] cache wipe failed: $e');
     }
   }
+  await MediaUploadService.clearVideoScratch();
 }
+
+/// Picked photos and videos on their way to being shrunk, one folder each:
+/// `<filesDir>/media_prepare/<id>/source.mp4`, the result in its `out/`.
+const kPrepareDir = 'media_prepare';
+
+/// Whether [path] is such a source, and not the file that is kept.
+bool isPrepareSource(String path) => path.contains('/$kPrepareDir/');
 
 /// MediaBlobStore — SOLE writer of blob rows + files (spec §4/§9).
 ///
@@ -108,12 +188,12 @@ class MediaBlobStore {
     required this.encryption,
     required Future<List<List<int>>> Function(String conversationId) resolveKey,
     required int Function() epoch,
-    Future<Directory> Function()? cacheDir,
+    Future<Directory> Function()? filesDir,
     http.Client? httpClient,
     this.mediaKeyFor,
   })  : _resolveKey = resolveKey,
         _epoch = epoch,
-        _cacheDir = cacheDir ?? getTemporaryDirectory,
+        _filesDir = filesDir ?? getApplicationSupportDirectory,
         _httpClient = httpClient ?? http.Client(),
         _ownsHttpClient = httpClient == null {
     // Startup maintenance (spec §9): janitor + first eviction pass, kicked
@@ -122,6 +202,7 @@ class MediaBlobStore {
     ready = _maintenance();
     // Auto-resume (spec §9): offline stays `queued`, drains on reconnect.
     _connSub = Connectivity().onConnectivityChanged.listen((results) {
+      pbClient.networkChanged();
       if (results.any((r) => r != ConnectivityResult.none)) {
         unawaited(onConnectivityRestored());
       }
@@ -145,10 +226,9 @@ class MediaBlobStore {
   /// a mutable holder.
   final int Function() _epoch;
 
-  /// App-private parent dir (moved convention: `getTemporaryDirectory()` —
-  /// the store then uses `<parent>/media_clear` exactly like the moved
-  /// code). Tests inject a temp-dir factory.
-  final Future<Directory> Function() _cacheDir;
+  /// App-private parent dir; the store uses `<parent>/media_clear`. Never the
+  /// cache dir: Android empties that. Tests inject a temp-dir factory.
+  final Future<Directory> Function() _filesDir;
   final http.Client _httpClient;
   final bool _ownsHttpClient;
 
@@ -211,7 +291,13 @@ class MediaBlobStore {
 
     // Terminal (spec §9): `failed` is NEVER auto-retried — only an
     // explicit future policy layer can move it.
-    if (row.state == BlobState.failed) return null;
+    // One exception: given up before its own key came (re-sent, or an older
+    // build that tried the chat key first). With the key here, it opens.
+    if (row.state == BlobState.failed &&
+        (row.errorClass != 'decrypt' ||
+            await mediaKeyFor?.call(_parseBlobId(blobId).$1) == null)) {
+      return null;
+    }
 
     // Coalesce: an in-flight pipeline (whatever state the row shows —
     // including a stale `downloading` whose process-local future is gone)
@@ -221,7 +307,9 @@ class MediaBlobStore {
 
     debugPrint('[Media] requestBlob $blobId reason=$reason '
         'state=${row.state.name}');
-    final run = _runPipeline(row);
+    final run = blobId.endsWith('_t')
+        ? _runPipeline(row).then(_upright)
+        : _runPipeline(row);
     _inflight[blobId] = run;
     try {
       return await run;
@@ -241,32 +329,44 @@ class MediaBlobStore {
     final prefix = '${serverId}_${thumb ? 't' : 'f'}_';
     if (!_stillValid(epochAtStart, 'downloading write')) return null;
     await dao.setState(blobId, BlobState.downloading);
+    UploadTicket? ticket; // a full file on its way: its ring and its ✕
     try {
       // ── Cleartext cache + fast path — MOVED VERBATIM from
       // MediaUploadService.getDecryptedMedia (guard 5: body unchanged
-      // except the two `getTemporaryDirectory`/`http.get` seams and the
+      // except the two folder/`http.get` seams and the
       // §11 epoch gates, ledgered in the handoff). ──
-      final cacheDir = await _cacheDir();
-      final mediaCache = Directory('${cacheDir.path}/media_clear');
+      final mediaCache =
+          Directory('${(await _filesDir()).path}/media_clear');
       if (!await mediaCache.exists()) {
         if (!_stillValid(epochAtStart, 'cache dir create')) return null;
         await mediaCache.create(recursive: true);
       }
-      await for (final entity in mediaCache.list()) {
-        if (entity is File && p.basename(entity.path).startsWith(prefix)) {
-          if (!_stillValid(epochAtStart, 'fast-path ready write')) {
-            return null;
+      // The row's own path first: a file [moveMediaOutOfCache] had to leave
+      // behind is not in this folder.
+      var here = localBlobFile(row);
+      if (here == null) {
+        await for (final entity in mediaCache.list()) {
+          if (entity is File && p.basename(entity.path).startsWith(prefix)) {
+            here = entity;
+            break;
           }
-          await dao.setState(
-            blobId,
-            BlobState.ready,
-            bytes: await entity.length(),
-            localPath: entity.path,
-            lastAccess: DateTime.now(),
-          );
-          return _withMeta(entity, row.meta);
         }
       }
+      if (here != null) {
+        if (!_stillValid(epochAtStart, 'fast-path ready write')) {
+          return null;
+        }
+        await dao.setState(
+          blobId,
+          BlobState.ready,
+          // A source is on its way out, see [registerSource].
+          bytes: isPrepareSource(here.path) ? 0 : await here.length(),
+          localPath: here.path,
+          lastAccess: DateTime.now(),
+        );
+        return _withMeta(here, row.meta);
+      }
+      if (!thumb) ticket = downloadTracker.start(blobId);
 
       // ── Record lookup — MOVED call. 404 here means the `message_media`
       // record has not landed yet (upload race #18): stay QUEUED so the
@@ -324,6 +424,17 @@ class MediaBlobStore {
           variables: [Variable.withString(hash), Variable.withString(blobId)],
         );
         row = row.copyWith(expectedHash: Value(hash));
+      } else {
+        // Sealed with its own key, and that key can still come: wait. The
+        // chat key can't open it, and trying would give it up for good.
+        final msg = await messages.getMessageByServerId(serverId);
+        if (msg != null &&
+            msg.scheme >= 1 &&
+            msg.decryptState != 'key_missing' &&
+            msg.decryptState != 'failed') {
+          await _safeQueued(epochAtStart, blobId);
+          return null;
+        }
       }
 
       // Strip the .enc suffix for the local file so viewers/open-external
@@ -342,22 +453,34 @@ class MediaBlobStore {
         // headers, or with no new bytes, throws into the catch → queued.
         // The abort closes the socket too, so a late answer is not left open.
         final abort = Completer<void>();
-        TimeoutException stalled() {
+        void close() {
           if (!abort.isCompleted) abort.complete();
+        }
+
+        TimeoutException stalled() {
+          close();
           return TimeoutException('media download stalled', _stallBound);
         }
+
+        ticket?.onCancel = close;
+        if (ticket?.cancelled ?? false) throw const UploadCancelled();
 
         final streamed = await _httpClient
             .send(http.AbortableRequest('GET', Uri.parse(url),
                 abortTrigger: abort.future)
               ..headers['Authorization'] = _pb.authStore.token)
             .timeout(_stallBound, onTimeout: () => throw stalled());
+        ticket?.total = streamed.contentLength ??
+            int.tryParse('${record.data['file_size']}') ??
+            0;
         final resp = http.Response.bytes(
           await http.ByteStream(streamed.stream.timeout(_stallBound,
                   onTimeout: (sink) => sink
                     ..addError(stalled())
-                    ..close()))
-              .toBytes(),
+                    ..close()).map((chunk) {
+            ticket?.count(chunk.length);
+            return chunk;
+          })).toBytes(),
           streamed.statusCode,
         );
         if (resp.statusCode != 200) {
@@ -423,6 +546,10 @@ class MediaBlobStore {
         }
         // MOVED write: decrypted bytes land ONLY at the final path.
         if (!_stillValid(epochAtStart, 'cleartext write')) return null;
+        if (ticket?.cancelled ?? false) {
+          await _deleteQuietly(epochAtStart, part);
+          throw const UploadCancelled();
+        }
         await localFile.writeAsBytes(clear, flush: true);
         await _deleteQuietly(epochAtStart, part);
         // Forgotten while this download ran: no row points at this file now.
@@ -467,12 +594,21 @@ class MediaBlobStore {
       await _maybeEvictDeferred();
       return result;
     } catch (e) {
+      // ✕ on the pill: not `queued`, or the next reconnect would fetch it.
+      if (ticket?.cancelled ?? false) {
+        if (_stillValid(epochAtStart, 'cancelled write')) {
+          await dao.setState(blobId, BlobState.evicted);
+        }
+        return null;
+      }
       // MOVED diagnostic line.
       debugPrint('[Media] getDecryptedMedia error: $e');
       // Offline / missing key / transient transport → queued (auto-resume
       // on reconnect; the catch NEVER produces a failed class).
       await _safeQueued(epochAtStart, blobId);
       return null;
+    } finally {
+      if (ticket != null) downloadTracker.end(blobId, ticket);
     }
   }
 
@@ -491,13 +627,8 @@ class MediaBlobStore {
     final epochAtStart = _epoch();
     if (!_stillValid(epochAtStart, 'registerLocal')) return null;
     final (serverId, thumb) = _parseBlobId(blobId);
-    Directory parent;
-    try {
-      parent = await _cacheDir();
-    } on MissingPluginException {
-      parent = Directory.systemTemp; // unit-test harness without path_provider
-    }
-    final mediaCache = Directory('${parent.path}/media_clear');
+    if (_forgotten.contains(serverId)) return null; // cancelled meanwhile
+    final mediaCache = Directory('${(await _parentDir()).path}/media_clear');
     await mediaCache.create(recursive: true);
     final dest = File('${mediaCache.path}/${serverId}_${thumb ? 't' : 'f'}_'
         '${p.basename(file.path)}');
@@ -529,6 +660,62 @@ class MediaBlobStore {
     return moved;
   }
 
+  Future<Directory> _parentDir() async {
+    try {
+      return await _filesDir();
+    } on MissingPluginException {
+      return Directory.systemTemp; // unit-test harness without path_provider
+    }
+  }
+
+  // ── Sources still to be shrunk (wave 4, D8) ─────────────────────────────
+
+  /// Takes a picked [file] over as `media_prepare/<id>/source.<ext>`. The
+  /// plain name matters: the video plugin reads the path as a web address, so
+  /// a `#` or `%` in a name breaks it.
+  Future<File> takeSource(String id, File file) async {
+    final dir = Directory('${(await _parentDir()).path}/$kPrepareDir/$id');
+    await dir.create(recursive: true);
+    final dest = '${dir.path}/source${p.extension(file.path).toLowerCase()}';
+    try {
+      return await file.rename(dest);
+    } on FileSystemException {
+      final copied = await file.copy(dest);
+      await file.delete();
+      return copied;
+    }
+  }
+
+  /// The bubble shows [source] while it is shrunk. Counted as 0 bytes: half a
+  /// gigabyte would make the clean-up drop everything else on the phone, also
+  /// what the server no longer has.
+  Future<void> registerSource({
+    required String blobId,
+    required File source,
+    required String meta,
+  }) => dao.upsert(MediaBlobTableCompanion.insert(
+        blobId: blobId,
+        messageId: _parseBlobId(blobId).$1,
+        localPath: Value(source.path),
+        bytes: const Value(0),
+        lastAccess: DateTime.now(),
+        state: const Value(BlobState.ready),
+        uploadPending: const Value(true),
+        meta: Value(meta),
+      ));
+
+  /// Deletes a source's folder once no chat waits for it any more.
+  Future<void> dropSource(String path) async {
+    if (!isPrepareSource(path)) return;
+    final dir = File(path).parent;
+    if (await dao.countUnder(dir.path) > 0) return;
+    try {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (e) {
+      debugPrint('[Media] source not dropped: ${e.runtimeType}');
+    }
+  }
+
   /// Message ids forgotten this session: a download still running for one
   /// must not leave a decrypted file behind, or bring its row back.
   final Set<String> _forgotten = {};
@@ -537,16 +724,19 @@ class MediaBlobStore {
   /// go, including a file no row points at (a crash before `ready`).
   Future<void> forgetLocal(String serverId) async {
     _forgotten.add(serverId);
+    String? source;
     for (final row in await dao.byMessageId(serverId)) {
       final path = row.localPath;
-      if (path != null) {
+      if (path != null && isPrepareSource(path)) {
+        source = path; // another chat may still need it
+      } else if (path != null) {
         try {
           await File(path).delete();
         } catch (_) {}
       }
     }
     try {
-      final dir = Directory('${(await _cacheDir()).path}/media_clear');
+      final dir = Directory('${(await _filesDir()).path}/media_clear');
       await for (final entity in dir.list()) {
         final name = entity.path.split(Platform.pathSeparator).last;
         if (name.startsWith('${serverId}_') && entity is File) {
@@ -557,6 +747,7 @@ class MediaBlobStore {
       debugPrint('[Media] forget sweep failed for $serverId: $e');
     }
     await dao.deleteByMessageId(serverId);
+    if (source != null) await dropSource(source);
   }
 
   // ── Record lookup (thin wrapper over the moved SDK call) ───────────────
@@ -604,18 +795,19 @@ class MediaBlobStore {
     final epochAtStart = _epoch();
     if (!_stillValid(epochAtStart, 'janitor reset')) return;
     await dao.resetDownloadingToQueued();
-    final Directory cacheDir;
+    final Directory filesDir;
     try {
-      cacheDir = await _cacheDir();
+      filesDir = await _filesDir();
     } catch (_) {
       // No app dir yet (pre-init / test harness without path_provider) —
       // nothing to sweep, stay silent.
       return;
     }
     try {
-      final mediaCache = Directory('${cacheDir.path}/media_clear');
-      if (!await mediaCache.exists()) return;
-      await for (final entity in mediaCache.list()) {
+      final mediaCache = Directory('${filesDir.path}/media_clear');
+      await for (final entity in await mediaCache.exists()
+          ? mediaCache.list()
+          : const Stream<FileSystemEntity>.empty()) {
         if (entity is File && entity.path.endsWith('.part')) {
           // Per-iteration §11 re-check — a logout mid-sweep stops the
           // remaining deletes.
@@ -625,6 +817,18 @@ class MediaBlobStore {
       }
     } catch (e) {
       debugPrint('[Media] janitor temp sweep failed: $e');
+    }
+    // Sources whose send never got as far as a row, or ended in a kill. Not
+    // the ones of the last minute: a share can be sending already.
+    final prepare = Directory('${filesDir.path}/$kPrepareDir');
+    if (!await prepare.exists()) return;
+    final old = DateTime.now().subtract(const Duration(minutes: 1));
+    await for (final dir in prepare.list()) {
+      if (dir is! Directory || (await dir.stat()).modified.isAfter(old)) {
+        continue;
+      }
+      if (!_stillValid(epochAtStart, 'janitor source delete')) return;
+      await dropSource('${dir.path}/source');
     }
   }
 

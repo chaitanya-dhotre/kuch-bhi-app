@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,6 +7,8 @@ import 'package:intl/intl.dart';
 
 import '../../../core/constants/app_strings.dart';
 import '../../../core/decrypt/body_cache.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
@@ -23,6 +27,7 @@ import '../providers/outbox_status_provider.dart';
 import '../providers/upload_progress_provider.dart';
 import '../chat_run_grouping.dart' show albumLabel;
 import '../message_offline_policy.dart';
+import 'kind_label.dart';
 import 'message_body_text.dart';
 import 'waiting_message_bubble.dart';
 import 'link_preview_card.dart';
@@ -32,13 +37,16 @@ import 'image_message_bubble.dart';
 import 'video_message_bubble.dart';
 import 'voice_message_bubble.dart';
 import 'voice_waveform.dart';
+import 'why_sheet.dart';
 import 'reaction_bar.dart';
 import 'reply_quote.dart';
 import 'swipe_to_reply.dart';
 import 'message_context_menu.dart';
+import 'chat_look_scope.dart';
 import 'expiry_badge.dart';
 import '../../stickers/sticker_widgets.dart';
-import '../../mascot/capy.dart';
+import '../../mascot/capy_face.dart';
+import '../../mascot/chat_capy_state.dart' show ChatCapyFace;
 
 // 5 deterministic sender name colors — Warm Pop tokens only (no violet/
 // indigo; spec veto). Names render on t.surface. Light surface needs dark
@@ -83,7 +91,7 @@ String _messageBodyLabel(Message message, String resolvedBody) {
   if (reason != null) return reason;
   if (message.decryptState == 'key_missing' ||
       message.decryptState == 'failed') {
-    return "Can't decrypt";
+    return kContentKeyLostCopy;
   }
 
   final body = resolvedBody.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -99,17 +107,20 @@ String _messageRowSemanticsLabel({
   required bool isMine,
   required String senderName,
   required String resolvedBody,
+  required bool hidden,
 }) {
   final sender = isMine
       ? 'You'
       : senderName.trim().isEmpty
       ? 'Unknown sender'
       : senderName.trim();
-  final body = _messageBodyLabel(message, resolvedBody);
+  final body = hidden
+      ? 'Hidden message'
+      : _messageBodyLabel(message, resolvedBody);
   final time = DateFormat('HH:mm').format(message.createdAt.toLocal());
   final status = message.status.trim().isEmpty ? 'unknown' : message.status;
   // J2.5.1: a sticker is content, read first ("Sticker, Hi").
-  if (message.type == 'sticker' && !message.isDeletedForEveryone) {
+  if (message.type == 'sticker' && !message.isDeletedForEveryone && !hidden) {
     return '$body. From $sender. Time $time. Status $status.';
   }
   return 'From $sender. $body. Time $time. Status $status.';
@@ -140,6 +151,7 @@ Widget _messageRowSemantics({
   bool? selected,
   VoidCallback? onTap,
   VoidCallback? onReply,
+  (String, VoidCallback)? reading,
 }) => Semantics(
   // Text-only rows collapse into one semantic leaf. Rows with media,
   // reactions, reply quotes, or retry controls keep explicit child nodes so
@@ -155,9 +167,11 @@ Widget _messageRowSemantics({
   onTap: onTap,
   onTapHint: selected == null ? null : (selected ? 'Deselect' : 'Select'),
   // W7: Reply without the swipe or the long-press sheet.
-  customSemanticsActions: onReply == null
-      ? null
-      : {const CustomSemanticsAction(label: 'Reply'): onReply},
+  customSemanticsActions: {
+    if (reading case (final label, final toggle)?)
+      CustomSemanticsAction(label: label): toggle,
+    if (onReply != null) const CustomSemanticsAction(label: 'Reply'): onReply,
+  },
   child: child,
 );
 
@@ -179,6 +193,7 @@ class MessageBubble extends ConsumerWidget {
     this.onReply,
     this.onReplyTap,
     this.album,
+    this.albumJump,
     this.onOpenAlbum,
   });
 
@@ -207,6 +222,9 @@ class MessageBubble extends ConsumerWidget {
   /// 12.5: an album's rows (2+, in order); [message] is its earliest row.
   final List<Message>? album;
 
+  /// C14: see [AlbumBubble.jump].
+  final ({int tile, int token})? albumJump;
+
   /// Tap on album tile i (D5).
   final ValueChanged<int>? onOpenAlbum;
 
@@ -233,13 +251,18 @@ class MessageBubble extends ConsumerWidget {
     final album = this.album;
     // F1/D6: an album's reactions, reply and pin act on its cover.
     final cover = album?.first ?? message;
-    final rowSemanticsLabel = album != null
+    // The chat hides its messages; [hidden]: and this one isn't held.
+    final scope = ChatLookScope.maybeOf(context);
+    final hides = scope?.look.hidden ?? false;
+    final hidden = ChatLookScope.hides(context);
+    final rowSemanticsLabel = album != null && !hidden
         ? albumSemanticsLabel(album, isMine: isMine, senderName: senderName)
         : _messageRowSemanticsLabel(
             message: message,
             isMine: isMine,
             senderName: senderName,
             resolvedBody: body,
+            hidden: hidden && message.type != 'system',
           );
 
     // ── System / info bubbles — no reply, no long-press, no sender meta ─
@@ -276,14 +299,32 @@ class MessageBubble extends ConsumerWidget {
     final mediaStatus = ownUpload && message.status != 'failed'
         ? 'pending'
         : message.status;
+    // Media whose key hasn't come has nothing to load yet: its line says what
+    // it waits for, as a text does. An album waits as one.
+    final sealedMedia =
+        const {'image', 'video', 'voice', 'document'}.contains(message.type) &&
+        (album ?? [message]).every(
+          (m) =>
+              m.decryptState == 'pending' &&
+              messageReasonText(m, senderName) != null,
+        );
     final Widget core;
-    if (album != null) {
+    if (sealedMedia) {
+      core = _TextBubble(
+        senderName: senderName,
+        message: cover,
+        isMine: isMine,
+        runStart: runStart,
+        skeletonShell: false,
+      );
+    } else if (album != null) {
       core = AlbumBubble(
         rows: album,
         isMine: isMine,
         runStart: runStart,
         senderName: senderName,
         onOpen: onOpenAlbum,
+        jump: albumJump,
       );
     } else if (message.type == 'voice' && mediaId != null) {
       core = VoiceMessageBubble(
@@ -403,7 +444,7 @@ class MessageBubble extends ConsumerWidget {
         : core;
 
     // B2: the time leaves the bubble for one line under the run's last.
-    final showMeta = runEnd || ChatInfoMode.of(context);
+    final showMeta = runEnd || (scope?.look.times ?? false);
     final metaStatus = album != null
         ? albumStatus([
             for (final m in album) mediaBubbleInputs(ref, m, isMine: isMine),
@@ -413,6 +454,7 @@ class MessageBubble extends ConsumerWidget {
         : message.status;
 
     final bubble = _LiftWhileMenu(
+      enabled: !hides, // holding reads it instead ([HoldToRead])
       open: (anchor, copy) => showMessageMenu(
         anchor: anchor,
         bubble: copy,
@@ -441,8 +483,8 @@ class MessageBubble extends ConsumerWidget {
                 child: Text(
                   senderName,
                   style: TextStyle(
-                    fontSize: 13,
-                    height: 18 / 13,
+                    fontSize: AppType.footnote,
+                    height: 18 / AppType.footnote,
                     fontWeight: FontWeight.w600,
                     color: _colorForSender(
                       message.senderId,
@@ -467,11 +509,10 @@ class MessageBubble extends ConsumerWidget {
                   left: isMine ? 0 : lead + ChatBubbleGeometry.nearMargin,
                   right: isMine ? ChatBubbleGeometry.nearMargin : 0,
                 ),
+                // It looks up who wrote the quoted message: guessing it from
+                // who sent this one was wrong for a reply to yourself, and
+                // in groups.
                 child: ReplyQuote(
-                  // The quote shows WHO was replied to, not who sent THIS message.
-                  // If I sent this message, I replied to the other user → show their name.
-                  // If other user sent this message, they replied to me → show 'You'.
-                  senderName: isMine ? senderName : 'You',
                   isMine: isMine,
                   // Local id while the reply is unsent, server id after the
                   // dual-truth stamp — ReplyQuote resolves BOTH.
@@ -550,11 +591,15 @@ class MessageBubble extends ConsumerWidget {
             child: bubble,
           );
 
-    // C1 / C2: 2 between bubbles of a run, 12 before a new run.
+    // C1 / C2: 2 between bubbles of a run, 8 before a quote, 12 before a
+    // new run.
     content = Padding(
       padding: EdgeInsets.only(
         top: runStart
             ? ChatBubbleGeometry.newRunGap
+            // A quote belongs to the bubble under it, not the one above.
+            : message.replyToId != null
+            ? ChatBubbleGeometry.quoteGap
             : ChatBubbleGeometry.runGap,
       ),
       child: content,
@@ -585,6 +630,10 @@ class MessageBubble extends ConsumerWidget {
       selected: selecting ? selected : null,
       onTap: selecting ? onSelect : null,
       onReply: selecting ? null : onReply,
+      reading: switch (scope?.toggleReading) {
+        final toggle? => (hidden ? 'Show message' : 'Hide message', toggle),
+        null => null,
+      },
       child: content,
     );
   }
@@ -597,8 +646,13 @@ class MessageBubble extends ConsumerWidget {
 /// copy of [child] where it sits; the original is hidden (its space kept,
 /// so nothing around it moves) until the copy has settled back.
 class _LiftWhileMenu extends StatefulWidget {
-  const _LiftWhileMenu({required this.open, required this.child});
+  const _LiftWhileMenu({
+    required this.enabled,
+    required this.open,
+    required this.child,
+  });
 
+  final bool enabled;
   final Future<void> Function(Rect anchor, Widget copy) open;
   final Widget child;
 
@@ -628,7 +682,11 @@ class _LiftWhileMenuState extends State<_LiftWhileMenu> {
     if (!mounted) return;
     final box = context.findRenderObject()! as RenderBox;
     final anchor = box.localToGlobal(Offset.zero) & box.size;
-    final copy = ChatInfoMode(on: ChatInfoMode.of(context), child: widget.child);
+    // Drawn outside the chat, so it takes the chat's look along.
+    final look = ChatLookScope.maybeOf(context)?.look;
+    final copy = look == null
+        ? widget.child
+        : ChatLookScope(look: look, child: widget.child);
     setState(() {});
     try {
       await widget.open(anchor, copy);
@@ -648,7 +706,7 @@ class _LiftWhileMenuState extends State<_LiftWhileMenu> {
 
   @override
   Widget build(BuildContext context) => GestureDetector(
-    onLongPress: _onLongPress,
+    onLongPress: widget.enabled ? _onLongPress : null,
     // A transition, not Opacity: tests count Opacity for the offline dim.
     child: FadeTransition(
       opacity: _lifted ? kAlwaysDismissedAnimation : kAlwaysCompleteAnimation,
@@ -691,7 +749,7 @@ class _OptimisticMediaPlaceholder extends StatelessWidget {
             child: failed
                 ? Text(kUploadNotSent, style: TextStyle(color: t.inkSoft))
                 : Icon(
-                    video ? Icons.videocam_outlined : Icons.photo_outlined,
+                    video ? AppIcons.video : AppIcons.photo,
                     size: 28,
                     color: t.inkFaint,
                   ),
@@ -706,8 +764,8 @@ class _OptimisticMediaPlaceholder extends StatelessWidget {
     final Widget content;
     if (failed) {
       content = _FailedUploadRow(
-        icon: voice ? Icons.mic_none_outlined : Icons.insert_drive_file_outlined,
-        label: voice ? 'Voice note not sent' : 'Document not sent',
+        icon: voice ? AppIcons.mic : AppIcons.document,
+        label: voice ? 'Voice message not sent' : 'Document not sent',
       );
     } else {
       content = Row(
@@ -737,7 +795,10 @@ class _OptimisticMediaPlaceholder extends StatelessWidget {
                     'Uploading document…',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: t.inkSoft, fontSize: 13),
+                    style: TextStyle(
+                      color: ChatBubbleFrame.softInk(context, isMine: isMine),
+                      fontSize: AppType.footnote,
+                    ),
                   ),
           ),
         ],
@@ -781,7 +842,7 @@ class _FailedUploadRow extends StatelessWidget {
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: t.ink, fontSize: 13),
+            style: TextStyle(color: t.ink, fontSize: AppType.footnote),
           ),
         ),
       ],
@@ -849,19 +910,19 @@ class TerminalFailureBanner extends StatelessWidget {
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.error_outline, size: 15, color: err),
+                      Icon(AppIcons.error, size: 15, color: err),
                       const SizedBox(width: 6),
                       Flexible(
                         child: Text(
                           'Failed to send',
                           style: TextStyle(
                             color: err,
-                            fontSize: 13,
+                            fontSize: AppType.footnote,
                             fontWeight: FontWeight.w600, // plan floor: ≥w600 12px
                           ),
                         ),
                       ),
-                      Icon(Icons.chevron_right, size: 15, color: err),
+                      Icon(AppIcons.chevronRight, size: 15, color: err),
                     ],
                   ),
                 ),
@@ -877,7 +938,7 @@ class TerminalFailureBanner extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     minimumSize: const Size(0, 36),
                     textStyle: const TextStyle(
-                      fontSize: 13,
+                      fontSize: AppType.footnote,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -890,7 +951,7 @@ class TerminalFailureBanner extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     minimumSize: const Size(0, 36),
                     textStyle: const TextStyle(
-                      fontSize: 13,
+                      fontSize: AppType.footnote,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -911,7 +972,8 @@ String failedSendReason(String? errorClass) => switch (errorClass) {
   'forbidden' => "You can't send to this chat any more.",
   'dead_link' => "This chat isn't on the server any more.",
   'payload_too_large' => 'This message is too big to send.',
-  'encrypt_failed' => "It couldn't be locked (encrypted) on this phone.",
+  'encrypt_failed' =>
+    "This phone couldn't lock the message to keep it private, so it wasn't sent.",
   _ => 'Something went wrong while sending it.',
 };
 
@@ -937,12 +999,11 @@ Future<void> showFailedSendSheet(
         children: [
           Row(
             children: [
-              const Capy(
-                view: CapyView.head,
-                size: 48,
-                mood: CapyMood.worried,
-                flip: true,
-                pettable: false,
+              const ExcludeSemantics(
+                child: SizedBox.square(
+                  dimension: 48,
+                  child: CapyFace(ChatCapyFace.worried),
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -952,15 +1013,15 @@ Future<void> showFailedSendSheet(
                     Text(
                       failedSendReason(errorClass),
                       style: TextStyle(
-                        fontSize: 15,
-                        height: 22 / 15,
+                        fontSize: AppType.subheadline,
+                        height: 22 / AppType.subheadline,
                         color: t.ink,
                       ),
                     ),
                     if (errorClass != null)
                       Text(
                         'Code: $errorClass',
-                        style: TextStyle(fontSize: 12, color: t.inkSoft),
+                        style: TextStyle(fontSize: AppType.caption1, color: t.inkSoft),
                       ),
                   ],
                 ),
@@ -1046,10 +1107,11 @@ class _TextBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     // F: while the text decrypts, the bubble itself is the placeholder in
     // its real shape (B1) and size; terminal decrypt states never are.
-    final placeholder =
-        skeletonShell &&
-        message.decryptState != 'key_missing' &&
-        message.decryptState != 'failed';
+    final terminal =
+        message.decryptState == 'key_missing' ||
+        message.decryptState == 'failed';
+    final placeholder = skeletonShell && !terminal;
+    final reasonText = messageReasonText(message, senderName);
     final frame = ChatBubbleFrame(
       isMine: isMine,
       runStart: runStart,
@@ -1062,12 +1124,13 @@ class _TextBubble extends StatelessWidget {
         children: [
           if (message.isDeletedForEveryone)
             ExcludeSemantics(
-              child: Text(
-                '🚫 Message deleted',
+              child: KindLabel(
+                AppIcons.deleted,
+                'Message deleted',
                 style: TextStyle(
                   fontStyle: FontStyle.italic,
-                  fontSize: 14,
-                  color: context.t.inkSoft,
+                  fontSize: AppType.subheadline,
+                  color: ChatBubbleFrame.softInk(context, isMine: isMine),
                 ),
               ),
             )
@@ -1078,13 +1141,17 @@ class _TextBubble extends StatelessWidget {
                 styleContext: isMine ? 'bubble.mine' : 'bubble',
                 decryptState: message.decryptState,
                 ciphertextLength: message.ciphertextLength,
-                reasonText:
-                    messageReasonText(message, senderName),
+                reasonText: reasonText,
                 skeletonShell: skeletonShell,
                 highlightQuery: highlightQuery,
                 highlightCurrent: highlightCurrent,
               ),
             ),
+          // Round 2 C21. Lines up with the sentence, past its icon.
+          if (!message.isDeletedForEveryone &&
+              terminal &&
+              (reasonText ?? kContentKeyLostCopy) == kContentKeyLostCopy)
+            const _WhyLink(),
 
           // Link preview
           if (url != null && !message.isDeletedForEveryone && !placeholder)
@@ -1093,6 +1160,47 @@ class _TextBubble extends StatelessWidget {
       ),
     );
     return placeholder ? SkeletonBreath(child: frame) : frame;
+  }
+}
+
+/// Round 2 C21: under "This message can't be opened on this phone".
+class _WhyLink extends StatelessWidget {
+  const _WhyLink();
+
+  @override
+  Widget build(BuildContext context) {
+    void onTap() => unawaited(
+      showWhySheet(context, title: kContentKeyLostCopy, why: kCantOpenWhyCopy),
+    );
+    return Semantics(
+      button: true,
+      label: kWhyLabel,
+      excludeSemantics: true,
+      onTap: onTap, // excludeSemantics drops the detector's own tap
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 36),
+          child: Padding(
+            padding: const EdgeInsets.only(left: 20, right: 16),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              widthFactor: 1,
+              heightFactor: 1,
+              child: Text(
+                kWhyLabel,
+                style: TextStyle(
+                  color: context.t.accentText,
+                  fontSize: AppType.footnote,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -1136,7 +1244,7 @@ class _SystemMessageBubble extends StatelessWidget {
               ciphertextLength: ciphertextLength,
               reasonText: reasonText,
               style: TextStyle(
-                fontSize: 12,
+                fontSize: AppType.caption1,
                 fontStyle: FontStyle.italic,
                 color: context.t.ink.withValues(alpha: 0.55),
                 fontWeight: FontWeight.w500,

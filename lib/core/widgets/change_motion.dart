@@ -1,9 +1,10 @@
+import 'package:flutter/physics.dart';
 import 'package:flutter/widgets.dart';
 
 import '../theme/tokens.dart';
 
 /// Motion C5 / C7 / D1: when [value] changes after the first paint, [child]
-/// pops from [from] to 1 on `springSoft`. Never on first paint (L1).
+/// pops from [from] to 1 on `springPop`. Never on first paint (L1).
 class PopOnChange extends StatefulWidget {
   const PopOnChange({
     super.key,
@@ -25,13 +26,14 @@ class _PopOnChangeState extends State<PopOnChange>
   late final AnimationController _c = AnimationController(
     vsync: this,
     value: 1,
+    upperBound: 2, // room for the spring to go past 1
   );
 
   @override
   void didUpdateWidget(PopOnChange old) {
     super.didUpdateWidget(old);
     if (old.value != widget.value) {
-      springTo(context, _c, WarmPopTokens.springSoft);
+      springTo(context, _c, WarmPopTokens.springPop);
     }
   }
 
@@ -96,9 +98,9 @@ class _FlashOnChangeState extends State<FlashOnChange>
 }
 
 /// Motion D2 (M-3): a row whose [slot] changed in a new [generation] slides
-/// from its old place over `motionBase` on `curveMove`; one that had a slot
-/// but no element (it was off screen) fades in instead. A new reorder
-/// mid-slide retargets from where the row is now. Rows are one height.
+/// from its old place on `springPage`; one that had a slot but no element (it
+/// was off screen) fades in instead. A new reorder mid-slide goes on from
+/// where the row is, with its speed. Rows are one height.
 /// The parent passes [previousSlot] only in the reorder's own frame.
 class ReorderSlide extends StatefulWidget {
   const ReorderSlide({
@@ -122,15 +124,24 @@ class _ReorderSlideState extends State<ReorderSlide>
     with SingleTickerProviderStateMixin {
   late final AnimationController _c = AnimationController(
     vsync: this,
-    duration: WarmPopTokens.motionBase,
     value: 1,
   );
   double _from = 0; // dy at the start of the slide
   bool _fade = false;
   late int _gen;
 
-  double get _dy =>
-      _from * (1 - WarmPopTokens.curveMove.transform(_c.value));
+  double get _dy => _from * (1 - _c.value);
+
+  /// From [_from] to rest; [speed] is the row's own, in dp per second.
+  void _slide([double speed = 0]) => _c.animateWith(
+    SpringSimulation(
+      WarmPopTokens.springPage,
+      0,
+      1,
+      _from == 0 ? 0 : -speed / _from,
+      snapToEnd: true,
+    ),
+  );
 
   bool get _moved =>
       widget.previousSlot != null && widget.previousSlot != widget.slot;
@@ -151,7 +162,7 @@ class _ReorderSlideState extends State<ReorderSlide>
       if (MediaQuery.disableAnimationsOf(context)) {
         _fade = false;
       } else {
-        _c.forward(from: 0);
+        _slide();
       }
     }
   }
@@ -164,9 +175,10 @@ class _ReorderSlideState extends State<ReorderSlide>
     if (!_moved || MediaQuery.disableAnimationsOf(context)) return;
     final box = context.findRenderObject() as RenderBox?;
     final h = box != null && box.hasSize ? box.size.height : 0.0;
+    final speed = -_from * _c.velocity;
     _from = _dy + (widget.previousSlot! - widget.slot) * h;
     _fade = false;
-    _c.forward(from: 0);
+    _slide(speed);
   }
 
   @override

@@ -1,9 +1,37 @@
 /// Shared helpers for media expiry display.
 library;
 
+import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import '../constants/app_constants.dart';
+
+/// Width/height from the encoded header (no pixel decode); null when [f]
+/// isn't a readable picture.
+Future<(int, int)?> imageSizeOf(File f) async {
+  try {
+    final buffer = await ui.ImmutableBuffer.fromUint8List(
+      await f.readAsBytes(),
+    );
+    final d = await ui.ImageDescriptor.encoded(buffer);
+    final size = (d.width, d.height);
+    d.dispose();
+    buffer.dispose();
+    return size;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// C9c: a video's [w]×[h], turned to match its [preview] frame. video_compress
+/// swaps the sides of an upright clip and leaves a rotated one's as they are,
+/// so its size can lie on its side; the frame is always the right way up.
+(int, int) uprightLike((int, int) preview, int w, int h) =>
+    (w > h) == (preview.$1 > preview.$2) ? (w, h) : (h, w);
+
+// C10: both rules below are about the SERVER's copy. A file that is on the
+// phone always shows, so ask `mediaFullLocalProvider` before saying "expired".
 
 /// Returns true if [expiresAt] is in the past.
 bool isExpired(DateTime? expiresAt) {

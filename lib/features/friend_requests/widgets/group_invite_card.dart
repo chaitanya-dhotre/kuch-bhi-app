@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../domain/entities/group_invite.dart';
+import '../../chat/message_offline_policy.dart' show kOfflineActionHint;
 import 'request_card.dart';
 
 class GroupInviteCard extends StatelessWidget {
@@ -69,8 +72,8 @@ class GroupInviteCard extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: t.ink,
-                              fontSize: 16,
-                              height: 1.375,
+                              fontSize: AppType.body,
+                              height: 22 / AppType.body,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
@@ -80,8 +83,8 @@ class GroupInviteCard extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: t.inkSoft,
-                              fontSize: 13,
-                              height: 1.385,
+                              fontSize: AppType.subheadline,
+                              height: 20 / AppType.subheadline,
                             ),
                           ),
                           if (members != null)
@@ -91,8 +94,8 @@ class GroupInviteCard extends StatelessWidget {
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 color: t.inkSoft,
-                                fontSize: 13,
-                                height: 1.385,
+                                fontSize: AppType.footnote,
+                                height: 18 / AppType.footnote,
                               ),
                             ),
                         ],
@@ -139,11 +142,11 @@ class GroupInviteCard extends StatelessWidget {
                     child: Padding(
                       padding: const EdgeInsets.only(top: 8),
                       child: Text(
-                        'Available online',
+                        kOfflineActionHint,
                         style: TextStyle(
-                          fontSize: 13,
-                          height: 18 / 13,
-                          color: t.inkFaint,
+                          fontSize: AppType.footnote,
+                          height: 18 / AppType.footnote,
+                          color: t.inkSoft,
                         ),
                       ),
                     ),
@@ -181,7 +184,7 @@ class _GroupAvatar extends StatelessWidget {
               shape: BoxShape.circle,
               border: Border.all(color: t.line),
             ),
-            child: Icon(Icons.group, size: 12, color: t.inkSoft),
+            child: Icon(AppIcons.groupOn, size: 12, color: t.inkSoft),
           ),
         ),
       ],

@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
+import '../../../core/widgets/search_field.dart';
 
 /// Home search pill, docked at the bottom of Home (D-1, Raycast look).
 
 /// The pill's height; the new-chat button beside it is the same size.
-const double kHomeBarHeight = 52;
+const double kHomeBarHeight = kSearchHeight;
 
 // Search icon 18.5 dp in, text at 48 dp, open or closed.
 const double _iconInset = 18.5;
@@ -109,8 +112,8 @@ class _HomeSearchBarState extends State<HomeSearchBar> {
       textInputAction: TextInputAction.search,
       textAlignVertical: TextAlignVertical.center,
       style: TextStyle(
-        fontSize: 13,
-        height: 18 / 13,
+        fontSize: AppType.body,
+        height: 22 / AppType.body,
         // Even leading: the glyphs sit in the middle of the line, not high.
         leadingDistribution: TextLeadingDistribution.even,
         color: t.ink,
@@ -118,8 +121,8 @@ class _HomeSearchBarState extends State<HomeSearchBar> {
       decoration: InputDecoration(
         hintText: 'Search chats',
         hintStyle: TextStyle(
-          fontSize: 13,
-          height: 18 / 13,
+          fontSize: AppType.body,
+          height: 22 / AppType.body,
           leadingDistribution: TextLeadingDistribution.even,
           color: t.inkFaint,
         ),
@@ -131,7 +134,7 @@ class _HomeSearchBarState extends State<HomeSearchBar> {
           child: Padding(
             // The field adds 4 dp after its prefix itself.
             padding: EdgeInsets.only(left: _iconInset, right: _iconGap - 4),
-            child: Icon(Icons.search, size: 19),
+            child: Icon(AppIcons.search, size: 19),
           ),
         ),
         prefixIconColor: t.inkFaint,
@@ -157,7 +160,7 @@ class _HomeSearchBarState extends State<HomeSearchBar> {
                       width: 48,
                       height: kHomeBarHeight,
                     ),
-                    icon: const Icon(Icons.close, size: 18),
+                    icon: const Icon(AppIcons.close, size: 18),
                   ),
                 ),
               )
@@ -178,14 +181,14 @@ class _HomeSearchBarState extends State<HomeSearchBar> {
       child: Row(
         children: [
           ExcludeSemantics(
-            child: Icon(Icons.search, size: 19, color: t.inkFaint),
+            child: Icon(AppIcons.search, size: 19, color: t.inkFaint),
           ),
           const SizedBox(width: _iconGap),
           Text(
             'Search chats',
             style: TextStyle(
-              fontSize: 13,
-              height: 18 / 13,
+              fontSize: AppType.body,
+              height: 22 / AppType.body,
               leadingDistribution: TextLeadingDistribution.even,
               color: t.inkFaint,
             ),

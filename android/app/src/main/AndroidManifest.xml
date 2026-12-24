@@ -7,8 +7,12 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+    <!-- Sending goes on when the app is left (round 2 D8). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <application
-        android:label="kuch_bhi"
+        android:label="Kuch Bhi"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
@@ -53,6 +57,10 @@
                 <data android:mimeType="*/*"/>
             </intent-filter>
         </activity>
+        <service
+            android:name=".SendingService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"/>
         <!-- Default FCM notification channel for data-only messages -->
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"

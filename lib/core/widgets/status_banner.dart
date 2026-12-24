@@ -1,5 +1,9 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/tokens.dart';
+import '../theme/app_type.dart';
+import '../constants/app_strings.dart';
+import '../theme/app_icons.dart';
+import 'first_line_icon.dart';
 
 /// Inline status strip (offline, syncing, key waiting…). Optional retry.
 class StatusBanner extends StatelessWidget {
@@ -12,6 +16,7 @@ class StatusBanner extends StatelessWidget {
     this.onAction,
   });
   final String message;
+  /// An 18 dp icon; it sits on the message's first line.
   final Widget? leading;
   final VoidCallback? onRetry;
 
@@ -33,12 +38,26 @@ class StatusBanner extends StatelessWidget {
       ),
       child: Row(
         children: [
-          if (leading != null) ...[leading!, const SizedBox(width: 8)],
           Expanded(
-            child: Text(
-              message,
-              style: TextStyle(
-                  fontSize: 13, fontWeight: FontWeight.w600, color: t.ink),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (leading != null) ...[
+                  FirstLineIcon(lineHeight: 18, child: leading!),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(
+                  child: Text(
+                    message,
+                    style: TextStyle(
+                      fontSize: AppType.footnote,
+                      height: 18 / AppType.footnote,
+                      fontWeight: FontWeight.w600,
+                      color: t.ink,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
           if (onRetry != null)
@@ -49,7 +68,7 @@ class StatusBanner extends StatelessWidget {
                   minimumSize: const Size(0, 48),
                   padding: const EdgeInsets.symmetric(horizontal: 8)),
               child: const Text('Retry',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                  style: TextStyle(fontSize: AppType.footnote, fontWeight: FontWeight.w600)),
             ),
           if (onAction != null && actionLabel != null)
             TextButton(
@@ -60,10 +79,40 @@ class StatusBanner extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(horizontal: 12)),
               child: Text(actionLabel!,
                   style: const TextStyle(
-                      fontSize: 15, fontWeight: FontWeight.w600)),
+                      fontSize: AppType.subheadline, fontWeight: FontWeight.w600)),
             ),
         ],
       ),
     );
   }
+}
+
+/// "You're offline" on a page whose buttons need the server.
+class OfflineNote extends StatelessWidget {
+  const OfflineNote({
+    super.key,
+    required this.visible,
+    this.padding = const EdgeInsets.fromLTRB(12, 4, 12, 4),
+  });
+
+  final bool visible;
+  final EdgeInsets padding;
+
+  @override
+  Widget build(BuildContext context) => AnimatedSwitcher(
+    duration: motionOf(context, WarmPopTokens.motionBase),
+    child: visible
+        ? Padding(
+            padding: padding,
+            child: StatusBanner(
+              message: kOfflineActionsCopy,
+              leading: Icon(
+                AppIcons.offline,
+                size: 18,
+                color: context.t.inkSoft,
+              ),
+            ),
+          )
+        : const SizedBox.shrink(),
+  );
 }

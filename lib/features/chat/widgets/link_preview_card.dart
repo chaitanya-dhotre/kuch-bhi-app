@@ -1,7 +1,12 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
+import '../../../core/utils/emoji_utils.dart' show drawnText;
 import 'expiry_badge.dart';
 
 /// Shows a URL card below message text: the domain only. F13: the phone
@@ -15,6 +20,18 @@ class LinkPreviewCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final uri = Uri.tryParse(url);
     final domain = uri?.host.isNotEmpty == true ? uri!.host : url;
+    // C20: a long link's own lines are wider than A2; the card matches them
+    // (15 and 24: the bubble text's size and its side padding).
+    final linkWidth = TextPainter.computeWidth(
+      text: TextSpan(
+        text: drawnText(url),
+        style: DefaultTextStyle.of(context).style.copyWith(fontSize: AppType.body),
+      ),
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(context),
+      textWidthBasis: TextWidthBasis.longestLine,
+      maxWidth: ChatBubbleGeometry.maxWidth(context) - 24,
+    );
 
     return Semantics(
       container: true,
@@ -29,7 +46,10 @@ class LinkPreviewCard extends StatelessWidget {
         child: Container(
           key: const ValueKey('link-preview-card'),
           margin: const EdgeInsets.only(top: 8),
-          width: ChatBubbleGeometry.attachmentWidthOf(context),
+          width: math.max(
+            ChatBubbleGeometry.attachmentWidthOf(context),
+            linkWidth,
+          ),
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
             color: context.t.surface2,
@@ -37,7 +57,7 @@ class LinkPreviewCard extends StatelessWidget {
           ),
           child: Row(
             children: [
-              Icon(Icons.link, color: context.t.inkSoft, size: 24),
+              Icon(AppIcons.link, color: context.t.inkSoft, size: 24),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
@@ -50,8 +70,8 @@ class LinkPreviewCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: context.t.ink,
-                        fontSize: 15,
-                        height: 22 / 15,
+                        fontSize: AppType.subheadline,
+                        height: 22 / AppType.subheadline,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
@@ -61,8 +81,8 @@ class LinkPreviewCard extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: context.t.inkSoft,
-                        fontSize: 13,
-                        height: 18 / 13,
+                        fontSize: AppType.footnote,
+                        height: 18 / AppType.footnote,
                       ),
                     ),
                   ],

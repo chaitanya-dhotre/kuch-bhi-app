@@ -53,10 +53,18 @@ final encryptionSyncProvider = FutureProvider<EncryptionSyncStatus>((ref) async 
     // restores with its recovery key; only a new account sets one up.
     if (await enc.hasIdentityKey()) return EncryptionSyncStatus.keyOk;
     try {
-      final row = await ref.read(identityServiceProvider).server.own(user.id);
-      return ((row?['reset_key'] as String?) ?? '').isEmpty
+      final identity = ref.read(identityServiceProvider);
+      final row = await identity.server.own(user.id);
+      // Sign-up saves the recovery key first; its start-up step makes and
+      // publishes the identity while this runs. Asking for setup again would
+      // make a second key that the server refuses.
+      if (await enc.hasIdentityKey()) return EncryptionSyncStatus.keyOk;
+      if (((row?['reset_key'] as String?) ?? '').isNotEmpty) {
+        return EncryptionSyncStatus.needsRestore;
+      }
+      return await identity.resetPub() == null
           ? EncryptionSyncStatus.needsSetup
-          : EncryptionSyncStatus.needsRestore;
+          : EncryptionSyncStatus.keyOk;
     } catch (_) {
       return EncryptionSyncStatus.needsRestore; // writes nothing (K3)
     }
@@ -172,19 +180,32 @@ void _recheckOnReconnect(Ref ref, Future<bool?> Function() shouldReroute) {
 
 /// Signal P3 (§10): what Home shows for the history backup. [prompt]
 /// opens the recovery-key prompt once (accounts with a `v2:` key backup);
-/// [paused] is the lasting banner after "Later".
-enum HistoryBackupHome { none, prompt, paused }
+/// [paused] is the lasting banner after "Later". [unlock] and [locked] are
+/// the same pair for a phone that signed back in: its older messages need
+/// the recovery key (round 2 D7).
+enum HistoryBackupHome { none, prompt, paused, unlock, locked }
+
+/// The unlock prompt opened by itself since this sign-in.
+const kHistoryUnlockShown = 'history_unlock_shown';
 
 final historyBackupHomeProvider =
     FutureProvider<HistoryBackupHome>((ref) async {
   final authState = ref.watch(authProvider).valueOrNull;
   if (authState is! AuthAuthenticated) return HistoryBackupHome.none;
   final enc = ref.read(encryptionServiceProvider);
-  if (!await enc.hasLocalPrivateKey()) return HistoryBackupHome.none;
-  if (!await ref.read(historyBackupServiceProvider).needsKey()) {
+  // Neither key: still in the restore or setup flow. After the legacy
+  // deletion date only the identity key is left.
+  if (!await enc.hasLocalPrivateKey() && !await enc.hasIdentityKey()) {
     return HistoryBackupHome.none;
   }
+  final backup = ref.read(historyBackupServiceProvider);
   final db = ref.read(appDatabaseProvider);
+  if (!await backup.needsKey()) {
+    if (!await backup.restoreOwed()) return HistoryBackupHome.none;
+    return await db.settingsDao.getSetting(kHistoryUnlockShown) == null
+        ? HistoryBackupHome.unlock
+        : HistoryBackupHome.locked;
+  }
   if (await db.settingsDao.getSetting(kHistoryPausedSetting) != null ||
       await db.settingsDao.getSetting(kHistoryPromptShown) != null) {
     return HistoryBackupHome.paused;
@@ -213,9 +234,14 @@ Future<bool> _backupBannerDue(
   final enc = ref.read(encryptionServiceProvider);
   final db = ref.read(appDatabaseProvider);
 
-  // If local private key does not exist, they are in the restore/setup flow anyway, so no banner.
-  final hasLocal = await enc.hasLocalPrivateKey();
-  if (!hasLocal) return false;
+  // Neither key: they are in the restore/setup flow anyway, so no banner.
+  // With only the identity key (after the legacy deletion date), a reset key
+  // kept here is a recovery key that may not have reached the server yet.
+  if (!await enc.hasLocalPrivateKey() &&
+      (!await enc.hasIdentityKey() ||
+          await ref.read(identityServiceProvider).resetPub() != null)) {
+    return false;
+  }
 
   // P6: tri-state — an offline check is unknown (null), and nagging a user
   // to back up a key that is very likely already backed up (server just

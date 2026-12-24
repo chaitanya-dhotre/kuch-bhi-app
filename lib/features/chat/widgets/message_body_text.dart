@@ -2,16 +2,21 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../../core/theme/app_type.dart';
 import 'expiry_badge.dart' show ChatBubbleGeometry;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/constants/app_strings.dart';
 import '../../../core/decrypt/body_cache.dart';
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
+import '../../../core/utils/emoji_utils.dart' show drawnText;
 import '../../../domain/entities/conversation.dart';
 import '../chat_run_grouping.dart' show albumLabel;
 import '../providers/album_provider.dart';
+import '../providers/chat_look_provider.dart';
 import '../providers/message_body_provider.dart';
+import 'kind_label.dart';
 
 /// THE body renderer (spec §8 placeholder law — Task 9).
 ///
@@ -65,25 +70,41 @@ class MessageBodyText extends ConsumerStatefulWidget {
       // Chat calm D2: ink on the own tint too (never onAccent). 15/20 keeps
       // a one-line bubble 38 dp tall with the 9 dp padding (B2).
       'bubble.mine' ||
-      'bubble' => TextStyle(color: t.ink, fontSize: 15, height: 20 / 15),
+      'bubble' => TextStyle(color: t.ink, fontSize: AppType.body, height: 22 / AppType.body),
       'emoji' => const TextStyle(fontSize: 40),
       'system' => TextStyle(
-        fontSize: 12,
+        fontSize: AppType.caption1,
         fontStyle: FontStyle.italic,
         fontWeight: FontWeight.w500,
         color: context.t.ink.withValues(alpha: 0.55),
       ),
       'preview' => TextStyle(
-        fontSize: 13,
+        fontSize: AppType.subheadline,
         fontWeight: FontWeight.w400,
         color: t.inkSoft,
       ),
-      _ => const TextStyle(fontSize: 15),
+      _ => const TextStyle(fontSize: AppType.body),
     };
   }
 
   @override
   ConsumerState<MessageBodyText> createState() => _MessageBodyTextState();
+}
+
+/// Under it, a bubble's own words can be selected ("Select text"); not its
+/// time, quote or reactions. [area] gives the selection to whoever put it
+/// here.
+class SelectableMessage extends InheritedWidget {
+  const SelectableMessage({
+    super.key,
+    required this.area,
+    required super.child,
+  });
+
+  final GlobalKey<SelectionAreaState> area;
+
+  @override
+  bool updateShouldNotify(SelectableMessage old) => old.area != area;
 }
 
 class _MessageBodyTextState extends ConsumerState<MessageBodyText> {
@@ -262,11 +283,28 @@ class _ResolvedBodyState extends State<_ResolvedBody> {
   @override
   Widget build(BuildContext context) {
     final query = widget.highlightQuery?.trim() ?? '';
-    final text = query.isEmpty
+    final area = widget.styleContext.startsWith('bubble')
+        ? context.dependOnInheritedWidgetOfExactType<SelectableMessage>()?.area
+        : null;
+    // C20: the bubble hugs its widest line, and links break at any letter.
+    // Not while it is selected: the break points would be copied too.
+    final text = area != null
+        ? SelectionArea(
+            key: area,
+            child: Text(
+              widget.body,
+              style: widget.style,
+              textWidthBasis: TextWidthBasis.longestLine,
+            ),
+          )
+        : query.isEmpty
         ? Text(
-            widget.body,
+            widget.styleContext == 'preview'
+                ? widget.body
+                : drawnText(widget.body),
             key: ValueKey('body-text-${widget.messageId}'),
             style: widget.style,
+            textWidthBasis: TextWidthBasis.longestLine,
             maxLines: widget.styleContext == 'preview' ? 1 : null,
             overflow: widget.styleContext == 'preview'
                 ? TextOverflow.ellipsis
@@ -278,6 +316,7 @@ class _ResolvedBodyState extends State<_ResolvedBody> {
               children: _highlightSpans(context, widget.body, query),
             ),
             key: ValueKey('body-text-${widget.messageId}'),
+            textWidthBasis: TextWidthBasis.longestLine,
             maxLines: widget.styleContext == 'preview' ? 1 : null,
             overflow: widget.styleContext == 'preview'
                 ? TextOverflow.ellipsis
@@ -319,14 +358,14 @@ class _ResolvedBodyState extends State<_ResolvedBody> {
     while (cursor < body.length) {
       final match = lowerBody.indexOf(lowerQuery, cursor);
       if (match < 0) {
-        spans.add(TextSpan(text: body.substring(cursor)));
+        spans.add(TextSpan(text: drawnText(body, cursor)));
         break;
       }
       if (match > cursor) {
-        spans.add(TextSpan(text: body.substring(cursor, match)));
+        spans.add(TextSpan(text: drawnText(body, cursor, match)));
       }
       final end = match + query.length;
-      spans.add(TextSpan(text: body.substring(match, end), style: markStyle));
+      spans.add(TextSpan(text: drawnText(body, match, end), style: markStyle));
       cursor = end;
     }
     return spans;
@@ -376,7 +415,11 @@ class _BodyPlaceholderState extends State<_BodyPlaceholder> {
 
   void _startTimer() {
     if (_terminal) return;
-    _timer = Timer(const Duration(milliseconds: 150), () {
+    // A line in the chat waits longer: it shows words, not bars (C13b).
+    final wait = Duration(
+      milliseconds: widget.styleContext == 'system' ? 1000 : 150,
+    );
+    _timer = Timer(wait, () {
       if (mounted) setState(() => _showSkeleton = true);
     });
   }
@@ -418,13 +461,12 @@ class _BodyPlaceholderState extends State<_BodyPlaceholder> {
     final t = context.t;
     final dim = widget.style.color ?? t.inkSoft;
     if (_terminal) {
-      final isBubbleContext =
-          widget.styleContext == 'bubble' ||
-          widget.styleContext == 'bubble.mine';
       final isPreviewContext = widget.styleContext == 'preview';
       final terminalStyle = widget.style.copyWith(
         color: dim,
-        fontSize: (widget.style.fontSize ?? 15).clamp(11.0, 15.0).toDouble(),
+        fontSize: (widget.style.fontSize ?? AppType.subheadline)
+            .clamp(AppType.caption2, AppType.subheadline)
+            .toDouble(),
         fontStyle: FontStyle.normal,
         fontWeight: FontWeight.w500,
       );
@@ -437,8 +479,8 @@ class _BodyPlaceholderState extends State<_BodyPlaceholder> {
             padding: const EdgeInsets.only(top: 2),
             child: Icon(
               widget.decryptState == 'failed'
-                  ? Icons.error_outline
-                  : Icons.lock_outline,
+                  ? AppIcons.error
+                  : AppIcons.lock,
               size: 14,
               color: dim.withValues(alpha: 0.75),
             ),
@@ -446,32 +488,21 @@ class _BodyPlaceholderState extends State<_BodyPlaceholder> {
           const SizedBox(width: 6),
           // Flexible: a reason line (signal P1) wraps inside the bubble.
           Flexible(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  widget.reasonText ?? "Can't decrypt",
-                  style: terminalStyle,
-                  maxLines: isPreviewContext ? 1 : null,
-                  overflow: isPreviewContext ? TextOverflow.ellipsis : null,
-                ),
-                if (isBubbleContext && widget.reasonText == null) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    'Ask them to resend',
-                    style: TextStyle(
-                      color: t.inkFaint,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w400,
-                    ),
-                  ),
-                ],
-              ],
+            child: Text(
+              widget.reasonText ?? kContentKeyLostCopy,
+              style: terminalStyle,
+              maxLines: isPreviewContext ? 1 : null,
+              overflow: isPreviewContext ? TextOverflow.ellipsis : null,
             ),
           ),
         ],
       );
+    }
+
+    // C13b: a line in the chat is never a bare grey bar. Its pill stays empty
+    // for a moment, then says something changed.
+    if (widget.styleContext == 'system') {
+      return Text(_showSkeleton ? kUnknownLineCopy : '', style: widget.style);
     }
 
     // Chat calm F: in a bubble the bubble itself is the placeholder (it
@@ -536,9 +567,14 @@ Size estimateBubbleTextSize(
   const sample = 'the quick brown fox jumps over a lazy dog ';
   final text = (sample * (chars ~/ sample.length + 1)).substring(0, chars);
   final painter = TextPainter(
-    text: TextSpan(text: text, style: style),
+    // In the app's own font, and hugging its widest line, as the text will.
+    text: TextSpan(
+      text: text,
+      style: DefaultTextStyle.of(context).style.merge(style),
+    ),
     textDirection: TextDirection.ltr,
     textScaler: MediaQuery.textScalerOf(context),
+    textWidthBasis: TextWidthBasis.longestLine,
     maxLines: 12,
   )..layout(maxWidth: ChatBubbleGeometry.maxWidth(context) - 24);
   final size = painter.size;
@@ -552,7 +588,7 @@ _PlaceholderMetrics _placeholderMetricsFor(
   required String styleContext,
   required int ciphertextLength,
 }) {
-  final fontSize = style.fontSize ?? 15;
+  final fontSize = style.fontSize ?? AppType.body;
   if (styleContext == 'emoji') {
     return const _PlaceholderMetrics(
       width: 56,
@@ -616,15 +652,15 @@ class _PlaceholderMetrics {
 }
 
 /// Constant label for a NON-text last message (spec §3 / P7: derived at
-/// render time from the row's `type` — the same glyphs the old stored
-/// `last_message_preview` column held, but never written anywhere).
+/// render time from the row's `type`, never written anywhere). Its icon is
+/// [kindIcon].
 String conversationPreviewLabel(String type) => switch (type) {
-  'image' => kPreviewPhotoLabel,
-  'video' => kPreviewVideoLabel,
-  'voice' => kPreviewVoiceLabel,
-  'document' => kPreviewDocumentLabel,
-  'sticker' => kPreviewStickerLabel,
-  'poll' => '📊 Poll',
+  'image' => kMediaRowPhotoLabel,
+  'video' => kMediaRowVideoLabel,
+  'voice' => kMediaRowVoiceLabel,
+  'document' => kMediaRowDocumentLabel,
+  'sticker' => 'Sticker',
+  'poll' => 'Poll',
   'system' => 'New message',
   _ => 'New message',
 };
@@ -653,6 +689,9 @@ class ConversationPreviewText extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final look = ref.watch(chatLookProvider(conversation.id));
+    if (look == null) return const _PreviewLoadingPlaceholder();
+    if (look.hidden) return _label(kMessagesHiddenCopy, context);
     final lastMsgAsync = ref.watch(
       conversationLastMessageProvider(conversation.id),
     );
@@ -672,7 +711,7 @@ class ConversationPreviewText extends ConsumerWidget {
               .valueOrNull;
     final album = albumRows != null && albumRows.length >= 2 ? albumRows : null;
     if (album != null && (lastMsg.type == 'image' || lastMsg.type == 'video')) {
-      return _label(albumLabel(album), context);
+      return _label(albumLabel(album), context, 'album');
     }
     if (lastMsg.type == 'text') {
       return MessageBodyText(
@@ -683,21 +722,24 @@ class ConversationPreviewText extends ConsumerWidget {
         style: style,
       );
     }
-    return _label(conversationPreviewLabel(lastMsg.type), context);
+    return _label(
+      conversationPreviewLabel(lastMsg.type),
+      context,
+      lastMsg.type,
+    );
   }
 
-  Widget _label(String text, BuildContext context) => Text(
-    text,
-    style:
-        style ??
-        TextStyle(
-          fontSize: 13,
-          fontWeight: FontWeight.w400,
-          color: context.t.inkSoft,
-        ),
-    maxLines: 1,
-    overflow: TextOverflow.ellipsis,
-  );
+  Widget _label(String text, BuildContext context, [String type = 'text']) =>
+      KindLabel(
+        kindIcon(type),
+        text,
+        style:
+            style ??
+            TextStyle(
+              fontSize: AppType.subheadline,
+              color: context.t.inkSoft,
+            ),
+      );
 }
 
 /// Loading state for the preview-row query itself. A row does not yet exist,

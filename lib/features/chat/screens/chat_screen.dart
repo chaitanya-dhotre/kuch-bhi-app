@@ -1,7 +1,10 @@
 import 'dart:async';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../voice_body.dart';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -17,47 +20,47 @@ import '../../../data/local/database/app_database.dart';
 import '../../../domain/entities/conversation.dart';
 import '../../../domain/entities/message.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart';
-import '../../../services/app_config_service.dart' show p4RaisedProvider, p5RaisedProvider;
+import '../../../services/app_config_service.dart' show p4RaisedProvider;
 import '../../../services/signal_providers.dart' show groupChainViewProvider;
-import '../../../core/constants/app_strings.dart' show kWaitingForAdminUpdate, kChainForkNotice;
+import '../../../core/constants/app_strings.dart';
 import '../../../services/presence_service.dart';
 import '../../../services/fcm_service.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
+import '../providers/chat_look_provider.dart';
 import '../providers/chat_provider.dart';
 import '../providers/message_body_provider.dart';
 import '../chat_run_grouping.dart';
 import '../message_offline_policy.dart';
 import 'album_screen.dart';
 import '../widgets/bubble_entrance.dart';
-import '../widgets/disappearing_dialog.dart';
-import '../widgets/mute_sheet.dart';
+import '../widgets/chat_capybara.dart';
 import '../widgets/key_change_card.dart';
 import '../../security/key_change_providers.dart';
 import '../../security/security_code_screen.dart';
+import '../../../core/widgets/app_field.dart' show KeepRoom;
+import '../../../core/widgets/floating.dart';
 import '../../../core/widgets/status_banner.dart';
 import '../../../data/local/database/contact_key_store.dart'
     show keyChangeLineUserId, keyChangeLineTextFor;
 import '../../../domain/entities/user.dart';
-import '../widgets/expiry_badge.dart' show ChatBubbleGeometry, ChatInfoMode;
+import '../widgets/chat_look_scope.dart';
+import '../widgets/expiry_badge.dart' show ChatBubbleFrame, ChatBubbleGeometry;
 import '../widgets/message_bubble.dart';
-import '../widgets/message_context_menu.dart';
 import '../widgets/message_input.dart';
 import '../widgets/pinned_message_banner.dart';
 import '../widgets/selection_bar.dart';
 import '../../share/send_to.dart' show forwardable;
 import '../../share/share_target_screen.dart' show forwardWithPicker;
-import '../../media/screens/media_docs_screen.dart';
 import '../../groups/screens/group_settings_screen.dart';
-import '../../starred_messages/screens/starred_messages_screen.dart';
 import '../../profile/screens/view_profile_screen.dart';
+import '../../../core/theme/page_motion.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/empty_state.dart';
 import '../../../core/widgets/skeleton.dart';
 import '../../mascot/capy.dart';
-import '../../mascot/capy_spots.dart';
-import '../../mascot/offline_bath_banner.dart';
 import '../../app_lock/app_lock_controller.dart';
 import '../../home/message_search.dart' show pendingChatJumpProvider;
+import '../show_in_chat.dart' show pendingChatSearchProvider;
 
 /// Account deletion A6: the DM composer slot for a deleted peer.
 const kDeletedAccountLock = 'This account was deleted.';
@@ -238,8 +241,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   int _offset = 40;
   bool _searchActive = false;
 
-  /// K2: the app-bar capybara shows every bubble's time. Off on every open.
-  bool _infoMode = false;
+  /// The lower edge of the top row: the capybara's menu opens under it.
+  final _rowHeight = ValueNotifier<double>(0);
   bool _historyExhausted = false;
   bool _historyLoadFailed = false;
   bool _showScrollToLatest = false;
@@ -251,6 +254,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   // B3/B4 drag range: the start row, its new state, the selection before
   // the drag, the finger, and the autoscroll tick.
   final _listKey = GlobalKey();
+  final _titleKey = GlobalKey();
   String? _dragAnchor;
   bool _dragOn = true;
   Set<String> _dragBase = const {};
@@ -261,9 +265,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   List<int> _matchItemIndices = []; // indices into _items (the flat list)
   int _matchIndex = 0;
   bool _searchPending = false;
-  // X8: "Nothing found" remounts after every keystroke's search, so the
-  // look-around is remembered here until results show or the query clears.
-  bool _lookedAround = false;
+  // The last answer was "Nothing found": the next one waits behind
+  // "Searching…" instead of flashing the list.
+  bool _foundNothing = false;
   // X8b (§H): the search outlived its grace, so "Searching…" may show.
   bool _searchSlow = false;
   Timer? _searchSlowTimer;
@@ -277,6 +281,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   // Cached items list so scroll helpers can access it
   List<_ChatItem> _items = [];
 
+  // The message the list starts at after a far jump; null = the newest
+  // ([_hopTo]). Its place in _items, the jump that is running, and whether
+  // the list waits unseen for the new place. A new start is a new list
+  // (_start): the old one would walk through every row to get there.
+  String? _anchorId;
+  int _anchorAt = 0;
+  int _start = 0;
+  int _hop = 0;
+  bool _hopping = false;
+
+  // The rows as last built, by message id: what one shows, its album, itself.
+  final Map<String, (Object, List<Message>?, Widget)> _rows = {};
+
   final Map<String, String> _senderNameCache = {};
 
   // Motion C1–C3 (entrances once per id), C7 (count while scrolled up) and
@@ -286,10 +303,19 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   List<_MsgItem> _lastMsgItems = const [];
   final Map<String, (_MsgItem, int)> _leaving = {};
   final Map<String, Timer> _leaveTimers = {};
-  bool get _atBottom => !_scrollCtrl.hasClients || _scrollCtrl.offset < 40;
+  /// The height of the top row and the notices under it, which lie over the
+  /// list. Starts at the row's usual height, so an opening chat is laid out
+  /// once.
+  late final _topRoom = ValueNotifier<double>(
+    MediaQuery.paddingOf(context).top + 56,
+  );
+
+  bool get _atBottom =>
+      !_scrollCtrl.hasClients || _scrollCtrl.position.extentBefore < 40;
 
   ProviderSubscription<AsyncValue<List<Message>>>? _markReadSub;
   ProviderSubscription<({String conversationId, String localId})?>? _jumpSub;
+  ProviderSubscription<String?>? _searchSub;
 
   /// T9 in-conversation search: 200ms debounce + per-keystroke cancel;
   /// bodies resolve through the provider (its own reads only).
@@ -340,7 +366,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         _matchIndex = 0;
         _searchPending = false;
         _searchSlow = false;
-        if (matches.isNotEmpty) _lookedAround = false;
+        _foundNothing = matches.isEmpty;
       });
       if (matches.isNotEmpty) _scrollToMatch(0);
     };
@@ -361,10 +387,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _jumpSub = ref.listenManual(pendingChatJumpProvider, (_, next) {
         if (!mounted || next == null || next.conversationId != _cid) return;
         ref.read(pendingChatJumpProvider.notifier).state = null;
-        final route = ModalRoute.of(context);
-        if (route != null) Navigator.of(context).popUntil((r) => r == route);
+        _closeAbove();
         unawaited(_jumpFromHome(next.localId));
       });
+      // "Search in this chat" on the page behind the name.
+      _searchSub = ref.listenManual(pendingChatSearchProvider, (_, next) {
+        if (!mounted || next != _cid) return;
+        ref.read(pendingChatSearchProvider.notifier).state = null;
+        _closeAbove();
+        setState(() => _searchActive = true);
+      }, fireImmediately: true);
       _markReadSub =ref.listenManual(messagesProvider(_cid), (_, next) {
         if (!mounted) return;
         if (!next.hasValue || next.value!.isEmpty) return;
@@ -402,9 +434,12 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     _markReadSub?.close();
     _jumpSub?.close();
+    _searchSub?.close();
     _markReadDebounce?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _scrollCtrl.dispose();
+    _topRoom.dispose();
+    _rowHeight.dispose();
     _searchCtrl.dispose();
     _pres.leaveChat(_cid);
     super.dispose();
@@ -422,7 +457,15 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
   }
 
+  /// Brings this chat back to the front.
+  void _closeAbove() {
+    final route = ModalRoute.of(context);
+    if (route != null) Navigator.of(context).popUntil((r) => r == route);
+  }
+
   Future<void> _enter() async {
+    await pageArrived(context);
+    if (!mounted) return;
     await ref.read(appLockProvider.notifier).whenUnlocked();
     if (!mounted) return;
     await ref.read(messageRepositoryProvider).markConversationRead(_cid);
@@ -432,7 +475,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
     final position = _scrollCtrl.position;
-    final awayFromLatest = position.pixels > position.viewportDimension;
+    final awayFromLatest = position.extentBefore > position.viewportDimension;
     if (awayFromLatest != _showScrollToLatest && mounted) {
       setState(() {
         _showScrollToLatest = awayFromLatest;
@@ -496,6 +539,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     }
     _trackLeaving(items);
     if (_historyExhausted) items.add(_HistoryEndItem());
+    _anchorAt = _anchorIndex(_items, items);
     _items = items;
     return items;
   }
@@ -562,7 +606,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _searchPending = q.trim().isNotEmpty;
       if (!_searchPending) {
         _matchItemIndices = [];
-        _lookedAround = false;
+        _foundNothing = false;
         _searchSlow = false;
         _searchSlowTimer?.cancel();
       } else if (!_searchSlow) {
@@ -614,10 +658,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
         (_matchItemIndices.isEmpty ? 1 : _matchItemIndices.length),
   );
 
-  /// Scrolls to [msg] whether it is currently rendered or not.
-  /// Fast path: widget in tree → ensureVisible.
-  /// Slow path: estimate offset by item index, then retry ensureVisible
-  /// once the ListView has rebuilt with the target item rendered.
   int _findFlatIndex(Message msg) {
     for (int i = 0; i < _items.length; i++) {
       final item = _items[i];
@@ -626,47 +666,157 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     return -1;
   }
 
-  /// Centres the item at [flatIndex] in the reversed list (index 0 = bottom,
-  /// offset 0). An off-screen item isn't built, so this jumps near it, then
-  /// steps a screen at a time toward it until it is built, and only then
-  /// centres it — an estimate alone stops short when bubble heights vary.
+  /// Centres the item at [flatIndex] in the reversed list. One that is built
+  /// is scrolled to; one further away becomes the list's start ([_hopTo]).
   Future<void> _scrollToFlatIndex(int flatIndex) async {
-    final duration = MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : WarmPopTokens.motionBase;
-    for (var attempt = 0; attempt < 30; attempt++) {
-      if (!mounted || !_scrollCtrl.hasClients) return;
-      if (flatIndex >= _items.length) return;
-      final target = _items[flatIndex];
-      final ctx = target is _MsgItem ? target.key.currentContext : null;
-      if (ctx != null && ctx.mounted) {
-        await Scrollable.ensureVisible(
-          ctx,
-          alignment: 0.5,
-          duration: duration,
-          curve: WarmPopTokens.curveMove,
-        );
-        return;
-      }
-      final pos = _scrollCtrl.position;
-      final built = [
-        for (var i = 0; i < _items.length; i++)
-          if (_items[i] case final _MsgItem m
-              when m.key.currentContext != null)
-            i,
-      ];
-      final double next;
-      if (attempt == 0 || built.isEmpty) {
-        next = flatIndex / _items.length.clamp(1, _items.length) *
-            pos.maxScrollExtent;
-      } else {
-        final older = flatIndex > built.last;
-        next = pos.pixels +
-            (older ? 1 : -1) * pos.viewportDimension * 0.8;
-      }
-      _scrollCtrl.jumpTo(next.clamp(0.0, pos.maxScrollExtent));
-      await WidgetsBinding.instance.endOfFrame;
+    // The list may be on its way back in place of "Searching…".
+    if (!_scrollCtrl.hasClients) await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || !_scrollCtrl.hasClients) return;
+    if (flatIndex >= _items.length) return;
+    final target = _items[flatIndex];
+    if (target is! _MsgItem) return;
+    final near = target.key.currentContext;
+    if (near != null) {
+      await _glideTo(near);
+      // After "Searching…" the rows are new, and the ones below this one grow
+      // once their reactions are there, which pushes it up: set it right.
+      final settled =
+          near.mounted &&
+          _scrollCtrl.hasClients &&
+          !_scrollCtrl.position.isScrollingNotifier.value;
+      return settled ? _glideTo(near) : null;
     }
+    final shown = _items.indexWhere(
+      (i) => i is _MsgItem && i.key.currentContext != null,
+    );
+    await _hopTo(target.msg.localId, older: flatIndex > shown);
+  }
+
+  Future<void> _glideTo(BuildContext row) async {
+    final to = _middleOf(row.findRenderObject()!);
+    if ((to - _scrollCtrl.position.pixels).abs() < 1) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _scrollCtrl.jumpTo(to);
+      return;
+    }
+    await _scrollCtrl.animateTo(
+      to,
+      duration: WarmPopTokens.motionBase,
+      curve: WarmPopTokens.curveMove,
+    );
+  }
+
+  /// The offset that shows [row] in the middle of what can be seen: the top
+  /// row and its notices lie over the list.
+  double _middleOf(RenderObject row) {
+    final pos = _scrollCtrl.position;
+    final middle = RenderAbstractViewport.of(row).getOffsetToReveal(row, .5);
+    return (middle.offset + _topRoom.value / 2).clamp(
+      pos.minScrollExtent,
+      pos.maxScrollExtent,
+    );
+  }
+
+  /// Shows [anchorId] in the middle without building what lies between: a
+  /// scroll there would lay out every message on the way, a third of a second
+  /// in one frame. The new place fades in and glides the last bit, from the
+  /// side it lies on. Null = the newest message, at the bottom.
+  Future<void> _hopTo(String? anchorId, {required bool older}) async {
+    final hop = ++_hop;
+    bool stale() => !mounted || hop != _hop || !_scrollCtrl.hasClients;
+    setState(() {
+      _anchorId = anchorId;
+      _start++;
+      _hopping = true;
+    });
+    _scrollCtrl.jumpTo(0);
+    await WidgetsBinding.instance.endOfFrame;
+    if (stale()) {
+      if (mounted && hop == _hop) setState(() => _hopping = false);
+      return;
+    }
+    final box = _msgKeys[anchorId]?.currentContext?.findRenderObject();
+    final pos = _scrollCtrl.position;
+    double inside(double pixels) =>
+        pixels.clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    final rest = box == null ? inside(0) : _middleOf(box);
+    final glide = pos.viewportDimension * (older ? -.3 : .3);
+    final still = MediaQuery.disableAnimationsOf(context);
+    if (!still) _scrollCtrl.jumpTo(inside(rest + glide));
+    setState(() => _hopping = false);
+    if (still || pos.pixels == rest) {
+      _scrollCtrl.jumpTo(rest);
+    } else {
+      await _scrollCtrl.animateTo(
+        rest,
+        duration: WarmPopTokens.motionSlow,
+        curve: WarmPopTokens.curveEnter,
+      );
+    }
+    if (!stale()) _releaseAnchor();
+  }
+
+  /// At the newest message the list starts there again, so a new one pushes
+  /// the others up instead of landing out of sight.
+  void _releaseAnchor() {
+    if (!mounted || _anchorId == null || _hopping) return;
+    if (!_scrollCtrl.hasClients) return;
+    if (_scrollCtrl.position.extentBefore > .5) return;
+    setState(() {
+      _anchorId = null;
+      _start++;
+    });
+    _scrollCtrl.jumpTo(0);
+  }
+
+  /// After the frame: a scroll can end while the list is being laid out.
+  bool _onScrollEnd(ScrollEndNotification _) {
+    if (_anchorId != null) {
+      WidgetsBinding.instance
+        ..addPostFrameCallback((_) => _releaseAnchor())
+        ..ensureVisualUpdate();
+    }
+    return false;
+  }
+
+  void _goToLatest() {
+    final pos = _scrollCtrl.position;
+    if (_anchorId != null || pos.extentBefore > 3 * pos.viewportDimension) {
+      unawaited(_hopTo(null, older: false));
+    } else {
+      unawaited(
+        _scrollCtrl.animateTo(
+          0,
+          duration: motionOf(context, WarmPopTokens.motionBase),
+          curve: WarmPopTokens.curveMove,
+        ),
+      );
+    }
+  }
+
+  /// The anchor's place in [items]. When its row is gone, the next one still
+  /// there takes over, so the screen stays where it is.
+  int _anchorIndex(List<_ChatItem> before, List<_ChatItem> items) {
+    if (_anchorId == null) return 0;
+    int at(String? id) =>
+        items.indexWhere((i) => i is _MsgItem && i.msg.localId == id);
+    final now = at(_anchorId);
+    if (now >= 0) return now;
+    final was = before.indexWhere(
+      (i) => i is _MsgItem && i.msg.localId == _anchorId,
+    );
+    if (was >= 0) {
+      final older = before.skip(was + 1);
+      final newer = before.take(was).toList().reversed;
+      for (final i in older.followedBy(newer).whereType<_MsgItem>()) {
+        final next = at(i.msg.localId);
+        if (next < 0) continue;
+        _anchorId = i.msg.localId;
+        return next;
+      }
+    }
+    _anchorId = null;
+    return 0;
   }
 
   /// Unified jump for search/star/reply/pin. If the target is not in the
@@ -704,16 +854,46 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       return;
     }
     await _scrollToFlatIndex(flatIndex);
-    if (mounted) _flashMessage(msg.localId);
+    if (!mounted) return;
+    // The row's own id: a starred message can carry its server id instead.
+    final row = _items
+        .whereType<_MsgItem>()
+        .expand((item) => item.rows)
+        .where((r) => unitHolds([r], msg))
+        .firstOrNull;
+    _flashMessage((row ?? msg).localId);
+  }
+
+  /// C14: which photo of [album] the current jump is for.
+  ({int tile, int token})? _albumJump(List<Message>? album) {
+    final tile = album?.indexWhere((r) => r.localId == _flashMessageId) ?? -1;
+    return tile < 0 ? null : (tile: tile, token: _flashGeneration);
   }
 
   /// D-1: waits for the opened chat's rows to be built, then uses the same
-  /// jump + flash as search, stars and replies.
-  Future<void> _jumpFromHome(String localId) async {
+  /// jump + flash as search, stars and replies. [id] is the message's id on
+  /// this phone or, for a starred one, on the server.
+  Future<void> _jumpFromHome(String id) async {
     for (var i = 0; i < 50; i++) {
       if (!mounted) return;
       final rows = ref.read(messagesProvider(_cid)).valueOrNull;
-      final msg = rows?.where((m) => m.localId == localId).firstOrNull;
+      final msg = rows
+          ?.where((m) => m.localId == id || m.serverId == id)
+          .firstOrNull;
+      if (rows != null && msg == null) {
+        // Not on this phone yet: the jump fetches it first.
+        return _jumpToMessage(
+          Message(
+            localId: id,
+            serverId: id,
+            conversationId: _cid,
+            senderId: '',
+            type: 'text',
+            status: 'sent',
+            createdAt: DateTime.now(),
+          ),
+        );
+      }
       if (msg != null && _findFlatIndex(msg) >= 0) {
         await WidgetsBinding.instance.endOfFrame;
         if (mounted) await _jumpToMessage(msg);
@@ -826,7 +1006,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final local = box.globalToLocal(global);
     final id = _rowAt(
       box.localToGlobal(
-        Offset(local.dx, local.dy.clamp(1.0, box.size.height - 1)),
+        Offset(
+          local.dx,
+          local.dy.clamp(_topRoom.value + 1, box.size.height - 1),
+        ),
       ),
     );
     // Over a date row: the range stays where it was.
@@ -854,16 +1037,16 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
-  /// B4: a finger in the list's top or bottom 64dp scrolls that way, from
-  /// 0 at the band's inner edge to 1600 dp/s at the list's edge.
+  /// B4: a finger in the top or bottom 64dp of what can be seen scrolls that
+  /// way, from 0 at the band's inner edge to 1600 dp/s at the outer one.
   void _autoScrollTick() {
     final box = _listKey.currentContext?.findRenderObject() as RenderBox?;
     final pointer = _dragPointer;
     if (box == null || pointer == null || !_scrollCtrl.hasClients) return;
     const band = 64.0;
     const maxSpeed = 1600.0;
-    final y = box.globalToLocal(pointer).dy;
-    final h = box.size.height;
+    final y = box.globalToLocal(pointer).dy - _topRoom.value;
+    final h = box.size.height - _topRoom.value;
     // Reversed list: older history (up the screen) is +pixels.
     final speed = y < band
         ? (band - y).clamp(0.0, band) / band * maxSpeed
@@ -993,17 +1176,23 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     final conv = convAsync.asData?.value ?? widget.conversation;
     final messagesAsync = ref.watch(messagesProvider(_cid));
     final otherUserId = conv.otherUser?.id;
-    final presence = otherUserId != null
+    var presence = otherUserId != null
         ? ref
               .watch(_presenceProvider((userId: otherUserId, convId: _cid)))
               .asData
               ?.value
         : null;
+    // Whoever doesn't show their typing sees nobody's.
+    if (!(ref.watch(showTypingProvider).valueOrNull ?? false)) {
+      presence = presence?.withoutTyping;
+    }
 
     final myId = ref.watch(currentUserIdProvider).asData?.value ?? '';
     final isSending = ref.watch(sendMessageProvider);
     final activeReply = ref.watch(replyProvider(_cid));
     final isOnline = ref.watch(isOnlineProvider).value ?? true;
+    final look = ref.watch(chatLookProvider(_cid));
+    final times = look?.times ?? false;
     final messages = messagesAsync.asData?.value ?? [];
     if (messagesAsync.hasValue) {
       _newBelow += _entrances.observe(
@@ -1088,127 +1277,70 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
               ? (blockedBy != null
                     ? "Check ${blockedBy.displayName}'s new security code "
                           'to send here.'
-                    : ref.watch(p5RaisedProvider)
-                    ? kWaitingForAdminUpdate
-                    : 'Waiting for a group admin to come online and share the group key…')
+                    : kWaitingForAdminUpdate)
               : chainFork
               ? kChainForkNotice
               : null);
 
     return PopScope(
-      canPop: false,
+      // Known before a back swipe starts, or the page can't follow the finger.
+      canPop: !_selectionMode,
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        if (_selectionMode) return _exitSelection();
-        // Close now; the presence write is queued (it took ~10 s to answer
-        // on bad mobile data, and back looked dead until it did).
-        _pres.leaveChat(_cid);
-        Navigator.of(context).pop();
+        if (didPop) {
+          // Already closing; the presence write is queued (it took ~10 s to
+          // answer on bad mobile data, and back looked dead until it did).
+          unawaited(_pres.leaveChat(_cid));
+        } else if (_selectionMode) {
+          _exitSelection();
+        }
       },
-      child: Scaffold(
+      child: Stack(children: [Positioned.fill(child: ChatLookScope(
+        // Search shows everything: you open it on purpose.
+        look: look == null || _searchActive
+            ? (
+                times: times,
+                hidden: false,
+                colour: look?.colour ?? ChatColour.marigold,
+              )
+            : look,
+        child: Scaffold(
         backgroundColor: context.t.bg,
         resizeToAvoidBottomInset: true,
         body: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            SafeArea(
-              bottom: false,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
-                child: AnimatedSwitcher(
-                  // A5: reduced motion → no fade.
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : WarmPopTokens.motionFast,
-                  transitionBuilder: (child, animation) =>
-                      FadeTransition(opacity: animation, child: child),
-                  child: KeyedSubtree(
-                    key: ValueKey((_selectionMode, _searchActive)),
-                    child: _selectionMode
-                        ? _selectionBar(myId: myId, isLeft: isLeft)
-                        : _searchActive
-                        ? _searchBar(context, messages)
-                        : _mainBar(context, conv, presence, memberCount),
-                  ),
-                ),
-              ),
-            ),
-
-            if (_loadingMore)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(WarmPopTokens.radiusSm),
-                  child: LinearProgressIndicator(
-                    minHeight: 3,
-                    color: context.t.accent,
-                    backgroundColor: context.t.surface2,
-                  ),
-                ),
-              ),
-
-            if (_historyLoadFailed && !_loadingMore)
-              HistoryLoadFailedRow(online: isOnline, onRetry: _loadMore),
-
-            OfflineBathBanner(
-              padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
-              bordered: true,
-              onRetry: () => ref.invalidate(messagesProvider(_cid)),
-            ),
-
-            if (!_searchActive)
-              PinnedMessageBanner(
-                conversationId: _cid,
-                onTap: (m) => unawaited(_jumpToMessage(m)),
-              ),
-
-            // F3 C3: a member's new code blocks them (I'm admin) or me.
-            // D8: fades in when it arrives, never at first paint.
-            AnimatedSwitcher(
-              duration: motionOf(context, WarmPopTokens.motionEnter),
-              reverseDuration: motionOf(context, WarmPopTokens.motionExit),
-              switchInCurve: WarmPopTokens.curveEnter,
-              switchOutCurve: WarmPopTokens.curveExit.flipped,
-              child: (bannerUser == null || _searchActive)
-                  ? const SizedBox.shrink()
-                  : Padding(
-                key: ValueKey('key-change-banner-${bannerUser.id}'),
-                padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                child: StatusBanner(
-                  key: const ValueKey('key-change-banner'),
-                  leading: Icon(
-                    Icons.shield_outlined,
-                    size: 18,
-                    color: context.t.accentText,
-                  ),
-                  message: blockedBy != null
-                      ? "${bannerUser.displayName}'s security code changed. "
-                            'Check it to keep chatting here.'
-                      : "${bannerUser.displayName}'s security code changed. "
-                            "They can't read new messages here until you "
-                            'check it.',
-                  actionLabel: 'Check',
-                  onAction: () => unawaited(
-                    openSecurityCode(
-                      context,
-                      userId: bannerUser.id,
-                      name: bannerUser.displayName,
-                      avatarUrl: bannerUser.avatarUrl,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
             Expanded(
               child: Stack(
                 children: [
-                  // F: content fades in over 150 ms (none under reduced motion).
-                  AnimatedSwitcher(
+                  // Under the top row and its notices: the list has that much
+                  // room above its first message, and everything in it that
+                  // asks for the free part of the screen finds it.
+                  Positioned.fill(
+                    child: Semantics(
+                      container: true,
+                      explicitChildNodes: true,
+                      sortKey: const OrdinalSortKey(1),
+                      child: ValueListenableBuilder(
+                        valueListenable: _topRoom,
+                        builder: (context, room, list) => MediaQuery(
+                          data: MediaQuery.of(context).copyWith(
+                            padding: MediaQuery.paddingOf(context).copyWith(
+                              top: room,
+                            ),
+                          ),
+                          child: list!,
+                        ),
+                        // F: content fades in over 150 ms (none under reduced
+                        // motion).
+                        child: AnimatedSwitcher(
                     duration: MediaQuery.disableAnimationsOf(context)
                         ? Duration.zero
                         : WarmPopTokens.motionFast,
-                    child: messagesAsync.when(
+                    // Until the chat knows whether it hides its messages, it
+                    // shows none.
+                    child: (look == null
+                        ? const AsyncLoading<List<Message>>()
+                        : messagesAsync).when(
                     loading: () => const _ChatLoadingState(),
                     error: (e, _) => ChatLoadError(
                       onRetry: () => ref.invalidate(messagesProvider(_cid)),
@@ -1228,7 +1360,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                               _searchCtrl.text.trim().isNotEmpty &&
                               _searchPending &&
                               _matchItemIndices.isEmpty &&
-                              (_searchSlow || _lookedAround)
+                              (_searchSlow || _foundNothing)
                         ? _SearchBusyState(query: _searchCtrl.text.trim())
                         : _searchActive &&
                               _searchCtrl.text.trim().isNotEmpty &&
@@ -1236,15 +1368,20 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                               _matchItemIndices.isEmpty
                         ? _SearchEmptyState(
                             query: _searchCtrl.text.trim(),
-                            lookAround: !_lookedAround,
-                            onLookedAround: () => _lookedAround = true,
                           )
-                        : _selectionGestures(ChatInfoMode(on: _infoMode, child: ListView.builder(
+                        : _selectionGestures(AnimatedOpacity(
+                          opacity: _hopping ? 0 : 1,
+                          duration: _hopping
+                              ? Duration.zero
+                              : motionOf(context, WarmPopTokens.motionFast),
+                          child: NotificationListener<ScrollEndNotification>(
+                            onNotification: _onScrollEnd,
+                            child: _ChatList(
                             key: _listKey,
                             controller: _scrollCtrl,
-                            reverse: true,
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            itemCount: items.length,
+                            start: _start,
+                            anchor: _anchorAt,
+                            count: items.length,
                             itemBuilder: (_, i) {
                               final item = items[i];
 
@@ -1283,85 +1420,122 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                   _items[_matchItemIndices[_matchIndex]] ==
                                       item;
 
+                              final album = msgItem.album;
+                              final senderName = conv.isGroup
+                                  ? (_senderNameCache[msg.senderId] ??
+                                        'Unknown')
+                                  : (conv.otherUser?.displayName ?? 'Unknown');
+                              final query =
+                                  _searchActive &&
+                                      _searchCtrl.text.trim().isNotEmpty
+                                  ? _searchCtrl.text
+                                  : null;
+                              final flash = msgItem.rows.any(
+                                (r) => r.localId == _flashMessageId,
+                              );
+                              final jump = _albumJump(album);
+                              final selected = _isSelected(msgItem);
+                              final motion = _entrances.take(msg.localId);
+                              final flight = _entrances.takeFlight(
+                                msg.localId,
+                              );
+                              // F3 D6: a "security code changed" line opens
+                              // the code screen.
+                              final kcUser = keyChangeLineUserId(msg.localId);
+
+                              // The same widget as last time while nothing
+                              // this row shows has changed: the header (typing,
+                              // presence) redraws without the bubbles. A row
+                              // with an entrance isn't kept, or scrolling back
+                              // to it would play that again.
+                              final shows = (
+                                (msg, isMine, conv.isGroup, senderName),
+                                (msgItem.runStart, msgItem.runEnd),
+                                (msgItem.streakStart, isMatch, isCurrent),
+                                (query, jump, flash ? _flashGeneration : null),
+                                (selected, _selectionMode),
+                              );
+                              final keep =
+                                  motion == null &&
+                                  flight == null &&
+                                  kcUser == null &&
+                                  !msgItem.leaving;
+                              final last = _rows[msg.localId];
+                              if (keep &&
+                                  last != null &&
+                                  last.$1 == shows &&
+                                  listEquals(last.$2, album)) {
+                                return last.$3;
+                              }
+
                               final row = KeyedSubtree(
                                 key: msgItem.key,
                                 child: BubbleEntrance(
-                                  motion: _entrances.take(msg.localId),
-                                  flight: _entrances.takeFlight(msg.localId),
+                                  motion: motion,
+                                  // The time line shows once per run, under
+                                  // its last bubble (with times on: always).
+                                  takenOver:
+                                      msgItem.runStart ||
+                                          !msgItem.runEnd ||
+                                          times
+                                      ? 0
+                                      : ChatBubbleGeometry.metaHeight(context),
+                                  held: isMine ? _entrances.held : null,
+                                  flight: flight,
                                   snap: _entrances.snap,
                                   leaving: msgItem.leaving,
                                   onLeft: () => _dropLeaving(msg.localId),
                                   child: _HighlightWrapper(
                                   active: isMatch,
                                   current: isCurrent,
-                                  flash: msgItem.rows.any(
-                                    (r) => r.localId == _flashMessageId,
-                                  ),
+                                  flash: flash,
                                   flashToken: _flashGeneration,
-                                  child: MessageBubble(
+                                  child: HoldToRead(child: MessageBubble(
                                     message: msg,
                                     isMine: isMine,
                                     isGroup: conv.isGroup,
                                     runStart: msgItem.runStart,
                                     runEnd: msgItem.runEnd,
                                     streakStart: msgItem.streakStart,
-                                    searchQuery:
-                                        _searchActive &&
-                                            _searchCtrl.text.trim().isNotEmpty
-                                        ? _searchCtrl.text
-                                        : null,
+                                    searchQuery: query,
                                     searchCurrent: isCurrent,
-                                    album: msgItem.album,
+                                    album: album,
+                                    albumJump: jump,
                                     onOpenAlbum: (tile) {
-                                      final album = msgItem.album;
                                       if (album == null || album.isEmpty) {
                                         return;
                                       }
                                       final page = AlbumScreen(
-                                            conversationId: _cid,
-                                            albumId: album.first.albumId!,
-                                            senderName: conv.isGroup
-                                                ? (_senderNameCache[
-                                                          msg.senderId] ??
-                                                      'Unknown')
-                                                : (conv.otherUser
-                                                          ?.displayName ??
-                                                      'Unknown'),
-                                            timestamp: msg.createdAt,
-                                            initialIndex: tile,
-                                          );
-                                      // G1: reduced motion → no route animation.
+                                        conversationId: _cid,
+                                        albumId: album.first.albumId!,
+                                        senderName: senderName,
+                                        timestamp: msg.createdAt,
+                                        initialIndex: tile,
+                                      );
                                       Navigator.of(context).push(
-                                        MediaQuery.disableAnimationsOf(context)
-                                            ? PageRouteBuilder<void>(
-                                                transitionDuration:
-                                                    Duration.zero,
-                                                reverseTransitionDuration:
-                                                    Duration.zero,
-                                                pageBuilder: (_, _, _) => page,
-                                              )
-                                            : MaterialPageRoute<void>(
-                                                builder: (_) => page,
-                                              ),
+                                        KbPageRoute<void>(builder: (_) => page),
                                       );
                                     },
-                                    selected: _isSelected(msgItem),
+                                    selected: selected,
                                     selecting: _selectionMode,
                                     // F1: an album selects as one unit.
                                     onSelect: _selectionMode
                                         ? () => _toggle(msgItem)
                                         : () => _enterSelection(msgItem),
-                                    senderName: conv.isGroup
-                                        ? (_senderNameCache[msg.senderId] ??
-                                              'Unknown')
-                                        : (conv.otherUser?.displayName ??
-                                              'Unknown'),
+                                    senderName: senderName,
                                     onReply: () =>
                                         ref.read(replyProvider(_cid).notifier).state =
                                             msg,
                                     onReplyTap: msg.replyToId != null
                                         ? () {
-                                            final orig = messages
+                                            // Read at the tap: older rows may
+                                            // have loaded since.
+                                            final orig = (ref
+                                                        .read(
+                                                          messagesProvider(_cid),
+                                                        )
+                                                        .valueOrNull ??
+                                                    const <Message>[])
                                                 .where(
                                                   (m) =>
                                                       m.serverId ==
@@ -1373,13 +1547,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                                             }
                                           }
                                         : null,
-                                  ),
+                                  )),
                                 ),
                                 ),
                               );
-                              // F3 D6: a "security code changed" line opens
-                              // the code screen.
-                              final kcUser = keyChangeLineUserId(msg.localId);
                               if (kcUser != null) {
                                 return _keyChangeLineTap(
                                   row,
@@ -1391,18 +1562,27 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                               }
                               // B5: system rows carry no tag, so taps and
                               // ranges skip them.
-                              return msg.type == 'system' || msgItem.leaving
+                              final Widget tagged =
+                                  msg.type == 'system' || msgItem.leaving
                                   ? row
                                   : MetaData(
                                       metaData: _RowTag(msg.localId),
                                       behavior: HitTestBehavior.opaque,
                                       child: row,
                                     );
+                              if (keep) {
+                                _rows[msg.localId] = (shows, album, tagged);
+                              }
+                              return tagged;
                             },
-                          ))),
+                          )))),
                     ),
                   ),
+                        ),
+                      ),
+                    ),
                   ),
+                  if (!_searchActive) BottomFade(controller: _scrollCtrl),
                   // C7: fades and scales in; hidden, it takes no taps.
                   Positioned(
                     right: 12,
@@ -1419,14 +1599,130 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                           curve: WarmPopTokens.curveEnter,
                       child: _ScrollLatestButton(
                         unreadCount: _newBelow > 0 ? _newBelow : conv.unreadCount,
-                        onPressed: () {
-                          _scrollCtrl.animateTo(
-                            0,
-                            duration: WarmPopTokens.motionBase,
-                            curve: WarmPopTokens.curveMove,
-                          );
-                        },
+                        onPressed: _goToLatest,
                       ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    // A layer of its own: scrolling doesn't draw it again.
+                    child: RepaintBoundary(
+                      child: Semantics(
+                        container: true,
+                        explicitChildNodes: true,
+                        sortKey: const OrdinalSortKey(0),
+                        child: MeasureHeight(
+                          onHeight: (height) => _topRoom.value = height,
+                          child: TopFade(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                MeasureHeight(
+                                  onHeight: (height) => _rowHeight.value = height,
+                                  child: SafeArea(
+                                  bottom: false,
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                                    child: AnimatedSwitcher(
+                                      // A5: reduced motion → no fade.
+                                      duration: motionOf(context, WarmPopTokens.motionFast),
+                                      // The rows can differ in height at large text; their
+                                      // buttons stay where they are.
+                                      layoutBuilder: (current, previous) => Stack(
+                                        alignment: Alignment.topCenter,
+                                        children: [...previous, ?current],
+                                      ),
+                                      child: KeyedSubtree(
+                                        key: ValueKey((_selectionMode, _searchActive)),
+                                        child: _selectionMode
+                                            ? _selectionBar(myId: myId, isLeft: isLeft)
+                                            : _searchActive
+                                            ? _searchBar(context, messages)
+                                            : _mainBar(context, conv, presence, memberCount),
+                                      ),
+                                    ),
+                                  ),
+                                  ),
+                                ),
+
+                                // First: a notice that comes and goes never
+                                // moves it.
+                                if (!_searchActive)
+                                  PinnedMessageBanner(
+                                    conversationId: _cid,
+                                    onTap: (m) => unawaited(_jumpToMessage(m)),
+                                  ),
+
+                                if (_loadingMore)
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(WarmPopTokens.radiusSm),
+                                      child: LinearProgressIndicator(
+                                        minHeight: 3,
+                                        color: context.t.accent,
+                                        backgroundColor: context.t.surface2,
+                                      ),
+                                    ),
+                                  ),
+
+                                if (_historyLoadFailed && !_loadingMore)
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                                    child: FloatingSurface(
+                                      radius: WarmPopTokens.radiusMd,
+                                      child: HistoryLoadFailedRow(
+                                        online: isOnline,
+                                        onRetry: _loadMore,
+                                      ),
+                                    ),
+                                  ),
+
+                                // F3 C3: a member's new code blocks them (I'm admin) or me.
+                                // D8: fades in when it arrives, never at first paint.
+                                AnimatedSwitcher(
+                                  duration: motionOf(context, WarmPopTokens.motionEnter),
+                                  reverseDuration: motionOf(context, WarmPopTokens.motionExit),
+                                  switchInCurve: WarmPopTokens.curveEnter,
+                                  switchOutCurve: WarmPopTokens.curveExit.flipped,
+                                  child: (bannerUser == null || _searchActive)
+                                      ? const SizedBox.shrink()
+                                      : Padding(
+                                    key: ValueKey('key-change-banner-${bannerUser.id}'),
+                                    padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                                    child: StatusBanner(
+                                      key: const ValueKey('key-change-banner'),
+                                      leading: Icon(
+                                        AppIcons.shield,
+                                        size: 18,
+                                        color: context.t.accentText,
+                                      ),
+                                      message: blockedBy != null
+                                          ? "${bannerUser.displayName}'s security code changed. "
+                                                'Check it to keep chatting here.'
+                                          : "${bannerUser.displayName}'s security code changed. "
+                                                "They can't read new messages here until you "
+                                                'check it.',
+                                      actionLabel: 'Check',
+                                      onAction: () => unawaited(
+                                        openSecurityCode(
+                                          context,
+                                          userId: bannerUser.id,
+                                          name: bannerUser.displayName,
+                                          avatarUrl: bannerUser.avatarUrl,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -1438,7 +1734,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
             // F3 D8: the card and the composer cross-fade when the code
             // changes or is accepted; nothing animates at first paint.
             if (!_searchActive)
-              AnimatedSwitcher(
+              ComposerSpace(held: _entrances.held, child: AnimatedSwitcher(
                 duration: motionOf(context, WarmPopTokens.motionEnter),
                 reverseDuration: motionOf(context, WarmPopTokens.motionExit),
                 switchInCurve: WarmPopTokens.curveEnter,
@@ -1502,8 +1798,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                               text: TextSpan(
                                 text: text,
                                 style: const TextStyle(
-                                  fontSize: 15,
-                                  height: 20 / 15,
+                                  fontSize: AppType.body,
+                                  height: 22 / AppType.body,
                                 ),
                               ),
                               textDirection: Directionality.of(context),
@@ -1513,7 +1809,9 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                             ))
                           .computeLineMetrics()
                           .length;
-                  _entrances.sending(lines <= 4 ? SendFlight(text, from) : null);
+                  final flight = lines <= 4 ? SendFlight(text, from) : null;
+                  _entrances.sending(flight);
+                  flight?.wait(context);
                 },
                 onSend: (text) {
                   final reply = ref.read(replyProvider(_cid));
@@ -1530,158 +1828,156 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
                       );
                 },
               ),
-              ),
+              )),
           ],
         ),
+      ))),
+      Positioned.fill(
+        child: ChatCapybara(
+          chatId: _cid,
+          rowHeight: _rowHeight,
+          shown: !_searchActive && !_selectionMode,
+          friendTyping: presence?.isTyping ?? false,
+          onRetry: () => ref.invalidate(messagesProvider(_cid)),
+          onShow: (id) => unawaited(_jumpFromHome(id)),
+        ),
       ),
+      ]),
     );
   }
 
   // ── App bars ──────────────────────────────────────────────────────────
 
+  /// Back, the name (it opens the page with everything about this chat) and
+  /// the capybara. The buttons keep their place at the top while the name
+  /// grows with the text.
   Widget _mainBar(
     BuildContext context,
     Conversation conv,
     OtherUserPresence? presence,
     int memberCount,
   ) {
-    return SizedBox(
-      height: 56,
-      child: Row(
-        children: [
-          BackButton(
-            color: context.t.ink,
-            onPressed: () {
-              _pres.leaveChat(_cid);
-              Navigator.of(context).pop();
-            },
+    final t = context.t;
+    // From 150 % text the picture steps aside, so the name has the room.
+    final large = MediaQuery.textScalerOf(context).scale(10) >= 15;
+    final status = TextStyle(fontSize: AppType.caption1, color: t.inkSoft);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: FloatingBack(
+            // The page's PopScope tells the server.
+            onPressed: () => Navigator.of(context).pop(),
           ),
-          Expanded(
-            child: Semantics(
-              button: true,
-              label: conv.isGroup ? 'Open group info' : 'Open profile',
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => _openConversationInfo(conv),
-                child: Row(
-                  children: [
-                    // B3: the same disc as the Home row (colour, initials),
-                    // so the flight between them has nothing to jump.
-                    ChatHero(
-                      tag: chatAvatarHeroTag(_cid),
-                      child: !conv.isGroup
-                      ? AppAvatar(
-                        radius: 18,
-                        url: conv.avatarUrl,
-                        initials: nameInitials(conv.displayName),
-                      )
-                      : Stack(
-                        children: [
-                          AppAvatar(
-                            radius: 18,
-                            url: conv.iconUrl,
-                            initials: nameInitials(conv.displayName),
-                          ),
-                          Positioned(
-                            bottom: 0,
-                            right: 0,
-                            child: Container(
-                              padding: const EdgeInsets.all(1.5),
-                              decoration: BoxDecoration(
-                                color: context.t.bg,
-                                shape: BoxShape.circle,
-                              ),
-                              child: Icon(
-                                Icons.group,
-                                size: 10,
-                                color: context.t.accent,
+        ),
+        const SizedBox(width: kFloatingGap),
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Align(
+              alignment: AlignmentDirectional.topStart,
+              heightFactor: 1,
+              child: FloatingSurface(
+                key: _titleKey,
+                child: Semantics(
+                  button: true,
+                  label: conv.isGroup ? 'Open group info' : 'Open profile',
+                  child: InkWell(
+                    onTap: () => _openConversationInfo(conv),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minHeight: kFloatingSize,
+                      ),
+                      child: Padding(
+                        padding: EdgeInsetsDirectional.fromSTEB(
+                          large ? 16 : 6,
+                          5,
+                          large ? 14 : 16,
+                          5,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (!large) ...[
+                              _titlePicture(context, conv),
+                              const SizedBox(width: 10),
+                            ],
+                            Flexible(
+                              // The longest status: a new one never moves the
+                              // pill's edge.
+                              child: KeepRoom(
+                                texts: [if (!conv.isGroup) 'Last seen just now'],
+                                style: status,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      conv.displayName,
+                                      maxLines: 1,
+                                      style: TextStyle(
+                                        fontSize: AppType.body,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.ink,
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    if (conv.isGroup)
+                                      Text(
+                                        '$memberCount member${memberCount == 1 ? '' : 's'}',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: status,
+                                      )
+                                    else if (presence != null)
+                                      ChatPresenceSubtitle(presence: presence),
+                                  ],
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          ChatHero(
-                            tag: chatNameHeroTag(_cid),
-                            child: Text(
-                              conv.displayName,
-                              maxLines: 1,
-                              style: TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                                color: context.t.ink,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          if (conv.isGroup)
-                            Text(
-                              '$memberCount member${memberCount == 1 ? '' : 's'}',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: context.t.inkSoft,
-                              ),
-                            )
-                          else if (presence != null)
-                            ChatPresenceSubtitle(presence: presence),
-                        ],
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
           ),
-          // K2 C1: always still (V5); mood is the only change.
-          // W3: TalkBack reads "Message times, off" as a switch.
-          Semantics(
-            container: true,
-            button: true,
-            toggled: _infoMode,
-            label: 'Message times',
-            excludeSemantics: true,
-            onTap: _toggleInfoMode,
-            child: IconButton(
-              tooltip: _infoMode ? 'Hide message times' : 'Show message times',
-              isSelected: _infoMode,
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              icon: Capy(
-                view: CapyView.head,
-                size: 32,
-                mood: _infoMode ? CapyMood.active : CapyMood.chill,
-                pettable: false,
-              ),
-              onPressed: _toggleInfoMode,
-            ),
-          ),
-          IconButton(
-            tooltip: 'Search messages',
-            color: context.t.inkSoft,
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            icon: const Icon(Icons.search),
-            onPressed: () => setState(() => _searchActive = true),
-          ),
-          IconButton(
-            tooltip: 'Chat actions',
-            color: context.t.inkSoft,
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            icon: const Icon(Icons.more_vert),
-            onPressed: () => _showChatMenu(context, conv),
-          ),
-        ],
-      ),
+        ),
+        const SizedBox(width: kFloatingGap),
+        // [ChatCapybara]'s place, in the layer above.
+        const SizedBox.square(dimension: kChatCapySize),
+      ],
     );
   }
 
-  void _toggleInfoMode() {
-    appHaptic(HapticsType.light);
-    setState(() => _infoMode = !_infoMode);
+  /// The same disc as the Home row (colour, initials).
+  Widget _titlePicture(BuildContext context, Conversation conv) {
+    final disc = AppAvatar(
+      radius: 18,
+      url: conv.isGroup ? conv.iconUrl : conv.avatarUrl,
+      initials: nameInitials(conv.displayName),
+    );
+    if (!conv.isGroup) return disc;
+    return Stack(
+      children: [
+        disc,
+        Positioned(
+          bottom: 0,
+          right: 0,
+          child: Container(
+            padding: const EdgeInsets.all(1.5),
+            decoration: BoxDecoration(
+              color: context.t.surface,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(AppIcons.groupOn, size: 10, color: context.t.accent),
+          ),
+        ),
+      ],
+    );
   }
 
   Widget _selectionBar({required String myId, required bool isLeft}) {
@@ -1719,81 +2015,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     child: list,
   );
 
-  Future<void> _showChatMenu(BuildContext context, Conversation conv) async {
-    final row = await ref
-        .read(appDatabaseProvider)
-        .conversationsDao
-        .getConversationById(_cid);
-    if (!context.mounted) return;
-    final disappearingDuration = row?.disappearingDuration ?? 0;
-    // F1: C4a, no header (decision 10); each callback is today's.
-    showActionSheet(
-      context: context,
-      haptic: false,
-      actions: [
-        ConversationMenuAction(
-          label: 'Media and docs',
-          icon: Icons.perm_media_outlined,
-          callback: () {
-            Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => MediaDocsScreen(conversationId: _cid),
-              ),
-            );
-          },
-        ),
-        ConversationMenuAction(
-          label: 'Starred messages',
-          icon: Icons.star_outline,
-          callback: () {
-            Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) => StarredMessagesScreen(
-                  conversationId: _cid,
-                  onJump: (m) => unawaited(_jumpToMessage(m)),
-                ),
-              ),
-            );
-          },
-        ),
-        if (conv.isGroup)
-          ConversationMenuAction(
-            label: 'Group info',
-            icon: Icons.group_outlined,
-            callback: () {
-              _openConversationInfo(conv);
-            },
-          ),
-        ConversationMenuAction(
-          label: 'Disappearing messages',
-          icon: Icons.timer_outlined,
-          trailing: disappearingDurationLabel(disappearingDuration),
-          callback: () {
-            unawaited(showDisappearingDialog(context, ref, _cid));
-          },
-        ),
-        // Mute spec S4: same row as the Home sheet.
-        muteMenuAction(context, ref, _cid, row?.muteUntil),
-        // F3 D7: the DM's security code.
-        if (!conv.isGroup && conv.otherUser != null)
-          ConversationMenuAction(
-            label: 'Security code',
-            icon: Icons.shield_outlined,
-            callback: () {
-              unawaited(
-                openSecurityCode(
-                  context,
-                  userId: conv.otherUser!.id,
-                  name: conv.displayName,
-                  avatarUrl: conv.otherUser!.avatarUrl,
-                ),
-              );
-            },
-          ),
-      ],
-    );
-  }
-
   /// F3 D6: wraps a key-change line so a tap opens that contact's code.
   Widget _keyChangeLineTap(
     Widget row,
@@ -1827,88 +2048,98 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
     );
   }
 
+  /// The page grows out of the name in the top bar, and goes back into it.
   void _openConversationInfo(Conversation conv) {
-    if (conv.isGroup) {
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => GroupSettingsScreen(conversation: conv),
-        ),
-      );
-    } else if (conv.otherUser != null) {
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (_) => ViewProfileScreen(user: conv.otherUser!),
-        ),
-      );
-    }
+    final other = conv.otherUser;
+    if (!conv.isGroup && other == null) return;
+    final title = _titleKey.currentContext;
+    Navigator.of(context).push(
+      KbPageRoute<void>(
+        from: title == null ? null : rectOnScreen(title),
+        builder: (_) => conv.isGroup
+            ? GroupSettingsScreen(conversation: conv)
+            : ViewProfileScreen(user: other!, conversation: conv),
+      ),
+    );
   }
 
+  /// Back keeps its place and closes the search; the field takes the name's.
   Widget _searchBar(BuildContext context, List<Message> messages) {
-    return Container(
-      constraints: const BoxConstraints(minHeight: 56),
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      decoration: BoxDecoration(
-        color: context.t.surface,
-        border: Border.all(color: context.t.line),
-        borderRadius: BorderRadius.circular(WarmPopTokens.radiusXl),
-        boxShadow: WarmPopTokens.cardShadow(context.t.shadow),
-      ),
+    final t = context.t;
+    Widget step(String tooltip, IconData icon, VoidCallback go) => IconButton(
+      tooltip: tooltip,
+      color: t.inkSoft,
+      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+      icon: Icon(icon),
+      onPressed: _matchItemIndices.isNotEmpty ? go : null,
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          IconButton(
+          FloatingButton(
             tooltip: 'Close search',
-            color: context.t.inkSoft,
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            icon: const Icon(Icons.arrow_back),
+            icon: AppIcons.back,
             onPressed: _closeSearch,
           ),
+          const SizedBox(width: kFloatingGap),
           Expanded(
-            child: TextField(
-              controller: _searchCtrl,
-              autofocus: true,
-              cursorColor: context.t.accent,
-              style: TextStyle(color: context.t.ink),
-              decoration: InputDecoration(
-                hintText: 'Search in conversation…',
-                hintStyle: TextStyle(color: context.t.inkFaint),
-                border: InputBorder.none,
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(vertical: 12),
+            child: FloatingSurface(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: kFloatingSize),
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 16, end: 14),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _searchCtrl,
+                          autofocus: true,
+                          cursorColor: t.accent,
+                          style: TextStyle(color: t.ink),
+                          decoration: InputDecoration(
+                            hintText: 'Search in this chat…',
+                            hintMaxLines: 1,
+                            hintStyle: TextStyle(color: t.inkFaint),
+                            border: InputBorder.none,
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 12,
+                            ),
+                          ),
+                          onChanged: (q) => _onSearchChanged(q, messages),
+                          onSubmitted: (_) => _nextMatch(),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        // §H: never 0/0 for a search that hasn't answered yet.
+                        _searchPending
+                            ? '…'
+                            : '${_matchItemIndices.isEmpty ? 0 : _matchIndex + 1}/${_matchItemIndices.length}',
+                        style: TextStyle(
+                          fontSize: AppType.footnote,
+                          color: t.inkSoft,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              onChanged: (q) => _onSearchChanged(q, messages),
-              onSubmitted: (_) => _nextMatch(),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 2),
-            child: Text(
-              // §H: never 0/0 for a search that hasn't answered yet.
-              _searchPending ? '…' : '${_matchItemIndices.isEmpty ? 0 : _matchIndex + 1}/${_matchItemIndices.length}',
-              style: TextStyle(fontSize: 13, color: context.t.inkSoft),
+          const SizedBox(width: kFloatingGap),
+          FloatingSurface(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Matches run newest-first (index 0 = bottom), so "next" is
+                // the older one above: up steps back in time, down forward.
+                step('Older match', AppIcons.chevronUp, _nextMatch),
+                step('Newer match', AppIcons.chevronDown, _prevMatch),
+              ],
             ),
-          ),
-          IconButton(
-            // Matches run newest-first (index 0 = bottom), so "next" is the
-            // older one above: up steps back in time, down forward.
-            tooltip: 'Older match',
-            color: context.t.inkSoft,
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            icon: const Icon(Icons.keyboard_arrow_up),
-            onPressed: _matchItemIndices.isNotEmpty ? _nextMatch : null,
-          ),
-          IconButton(
-            tooltip: 'Newer match',
-            color: context.t.inkSoft,
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            icon: const Icon(Icons.keyboard_arrow_down),
-            onPressed: _matchItemIndices.isNotEmpty ? _prevMatch : null,
-          ),
-          IconButton(
-            tooltip: 'Close search',
-            color: context.t.inkSoft,
-            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-            icon: const Icon(Icons.close),
-            onPressed: _closeSearch,
           ),
         ],
       ),
@@ -1921,7 +2152,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen>
       _matchItemIndices = [];
       _matchIndex = 0;
       _searchPending = false;
-      _lookedAround = false;
+      _foundNothing = false;
       _searchSlow = false;
       _searchSlowTimer?.cancel();
       _searchCtrl.clear();
@@ -1943,7 +2174,10 @@ class _ChatLoadingState extends StatelessWidget {
     return SkeletonGroup(
       child: ListView(
         key: const ValueKey('chat-loading'),
-        padding: const EdgeInsets.only(bottom: 8),
+        padding: EdgeInsets.only(
+          top: MediaQuery.paddingOf(context).top,
+          bottom: 8,
+        ),
         physics: const NeverScrollableScrollPhysics(),
         children: [
           const Padding(
@@ -2002,7 +2236,9 @@ class _ChatSkeletonBubble extends StatelessWidget {
         child: Skeleton(
           width: width,
           height: height,
-          color: isMine ? context.t.bubbleMine : context.t.surface2,
+          color: isMine
+              ? ChatBubbleFrame.ownFill(context)
+              : context.t.surface2,
           borderRadius: ChatBubbleGeometry.radius(
             isMine: isMine,
             runStart: runStart,
@@ -2035,14 +2271,14 @@ class ChatLoadError extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Center(child: capySpot('X9').build()),
+              const Center(child: Capy(CapyAct.worried, size: 72)),
               const SizedBox(height: 8),
               Row(
                 mainAxisSize: MainAxisSize.min,
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Icon(
-                    Icons.warning_amber_rounded,
+                    AppIcons.warning,
                     color: context.t.error,
                     size: 18,
                   ),
@@ -2051,7 +2287,7 @@ class ChatLoadError extends StatelessWidget {
                     child: Text(
                       "Couldn't load this chat.",
                       textAlign: TextAlign.center,
-                      style: TextStyle(color: context.t.ink, fontSize: 12.5),
+                      style: TextStyle(color: context.t.ink, fontSize: AppType.footnote),
                     ),
                   ),
                 ],
@@ -2086,7 +2322,7 @@ class HistoryLoadFailedRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final caption = TextStyle(color: context.t.inkSoft, fontSize: 12);
+    final caption = TextStyle(color: context.t.inkSoft, fontSize: AppType.caption1);
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Wrap(
@@ -2198,23 +2434,22 @@ class _ChatEmptyState extends StatelessWidget {
   Widget build(BuildContext context) {
     if (chatEmptyKind(hidden) == ChatEmptyKind.undecryptable) {
       return EmptyState(
-        title: 'Older messages unavailable',
-        subtitle:
-            'These messages were encrypted with a key this device no longer '
-            'has. Ask a group admin to re-share them.',
-        mascot: capySpot('X7').build(),
+        title: kOlderLockedTitle,
+        subtitle: kOlderLockedBody,
+        act: CapyAct.worried,
       );
     }
     return EmptyState(
       title: 'Say hello to $displayName',
       subtitle:
           'Messages here are end-to-end encrypted. Nobody else can read them.',
-      mascot: capySpot('X6').build(hops: hops),
+      act: CapyAct.wave,
+      hops: hops,
+      speaks: true,
     );
   }
 }
 
-/// X8b (mascot spec §H): a search still running holds up the magnifying glass.
 class _SearchBusyState extends StatelessWidget {
   const _SearchBusyState({required this.query});
 
@@ -2224,64 +2459,21 @@ class _SearchBusyState extends StatelessWidget {
   Widget build(BuildContext context) => EmptyState(
     title: 'Searching…',
     subtitle: 'Looking for “$query”.',
-    mascot: capySpot('X8b').build(),
+    act: CapyAct.search,
   );
 }
 
-/// X8 (mascot spec §G5): looks around once, shrugs, then gets sleepy.
-class _SearchEmptyState extends StatefulWidget {
-  const _SearchEmptyState({
-    required this.query,
-    required this.lookAround,
-    required this.onLookedAround,
-  });
+class _SearchEmptyState extends StatelessWidget {
+  const _SearchEmptyState({required this.query});
 
   final String query;
 
-  /// false = already looked around for this no-results query (decision 8).
-  final bool lookAround;
-  final VoidCallback onLookedAround;
-
   @override
-  State<_SearchEmptyState> createState() => _SearchEmptyStateState();
-}
-
-class _SearchEmptyStateState extends State<_SearchEmptyState> {
-  late final bool _play = widget.lookAround;
-  bool _sleepy = false;
-  Timer? _sleepyTimer;
-
-  @override
-  void initState() {
-    super.initState();
-    if (!_play) {
-      _sleepy = true;
-      return;
-    }
-    widget.onLookedAround();
-    _sleepyTimer = Timer(const Duration(milliseconds: 1600), () {
-      if (mounted) setState(() => _sleepy = true);
-    });
-  }
-
-  @override
-  void dispose() {
-    _sleepyTimer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final reduced = MediaQuery.disableAnimationsOf(context);
-    return EmptyState(
-      title: 'Nothing found',
-      subtitle: 'No messages match “${widget.query}”.',
-      mascot: capySpot('X8').build(
-        mood: _sleepy || reduced ? CapyMood.sleepy : null,
-        oneShot: _play && !reduced,
-      ),
-    );
-  }
+  Widget build(BuildContext context) => EmptyState(
+    title: 'Nothing found',
+    subtitle: 'No messages match “$query”.',
+    act: CapyAct.rest,
+  );
 }
 
 class ChatPresenceSubtitle extends StatelessWidget {
@@ -2299,7 +2491,7 @@ class ChatPresenceSubtitle extends StatelessWidget {
           const SizedBox(width: 4),
           Text(
             'typing…',
-            style: TextStyle(fontSize: 12, color: context.t.info),
+            style: TextStyle(fontSize: AppType.caption1, color: context.t.info),
           ),
         ],
       );
@@ -2319,14 +2511,14 @@ class ChatPresenceSubtitle extends StatelessWidget {
           const SizedBox(width: 5),
           Text(
             'Online',
-            style: TextStyle(fontSize: 12, color: context.t.success),
+            style: TextStyle(fontSize: AppType.caption1, color: context.t.success),
           ),
         ],
       );
     }
     return Text(
       presence.statusLabel,
-      style: TextStyle(fontSize: 12, color: context.t.inkSoft),
+      style: TextStyle(fontSize: AppType.caption1, color: context.t.inkSoft),
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
     );
@@ -2420,7 +2612,7 @@ class _ScrollLatestButton extends StatelessWidget {
               foregroundColor: context.t.inkSoft,
               side: BorderSide(color: context.t.accent),
             ),
-            icon: const Icon(Icons.keyboard_arrow_down),
+            icon: const Icon(AppIcons.chevronDown),
           ),
         ),
         if (unreadCount > 0)
@@ -2430,11 +2622,12 @@ class _ScrollLatestButton extends StatelessWidget {
             child: PopOnChange(
               value: unreadCount,
               child: Container(
-              constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+              constraints: const BoxConstraints(minWidth: 20, minHeight: 20),
               padding: const EdgeInsets.symmetric(horizontal: 4),
+              alignment: Alignment.center,
               decoration: BoxDecoration(
                 color: context.t.accent,
-                shape: BoxShape.circle,
+                borderRadius: BorderRadius.circular(WarmPopTokens.radiusPill),
                 border: Border.all(color: context.t.bg, width: 2),
               ),
               child: Text(
@@ -2442,7 +2635,8 @@ class _ScrollLatestButton extends StatelessWidget {
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   color: context.t.onAccent,
-                  fontSize: 9,
+                  fontSize: AppType.caption2,
+                  height: 14 / AppType.caption2,
                   fontWeight: FontWeight.w800,
                 ),
               ),
@@ -2469,7 +2663,7 @@ class _HistoryEndMarker extends StatelessWidget {
         ),
         child: Text(
           'This is the beginning of your chat…',
-          style: TextStyle(color: context.t.inkSoft, fontSize: 11),
+          style: TextStyle(color: context.t.inkSoft, fontSize: AppType.caption2),
         ),
       ),
     );
@@ -2506,7 +2700,7 @@ class _DateSeparator extends StatelessWidget {
         ),
         child: Text(
           _label(),
-          style: TextStyle(fontSize: 11, color: context.t.inkSoft),
+          style: TextStyle(fontSize: AppType.caption2, color: context.t.inkSoft),
         ),
       ),
     );
@@ -2514,6 +2708,58 @@ class _DateSeparator extends StatelessWidget {
 }
 
 // ── Search highlight wrapper ───────────────────────────────────────────────
+
+/// The messages, newest at the bottom. Offset 0 is the start of row [anchor];
+/// rows newer than it lie below that, so any row can be the start without the
+/// ones before it being laid out.
+class _ChatList extends StatelessWidget {
+  const _ChatList({
+    super.key,
+    required this.controller,
+    required this.start,
+    required this.anchor,
+    required this.count,
+    required this.itemBuilder,
+  });
+
+  final ScrollController controller;
+
+  /// Changes with each new [anchor], so no row is laid out only to be passed.
+  final int start;
+  final int anchor;
+  final int count;
+  final IndexedWidgetBuilder itemBuilder;
+
+  static const _gap = 8.0;
+
+  @override
+  Widget build(BuildContext context) => CustomScrollView(
+    controller: controller,
+    reverse: true,
+    center: ValueKey(('older', start)),
+    slivers: [
+      SliverPadding(
+        key: ValueKey(('newer', start)),
+        padding: EdgeInsets.only(bottom: anchor == 0 ? 0 : _gap),
+        sliver: SliverList.builder(
+          itemCount: anchor,
+          itemBuilder: (context, i) => itemBuilder(context, anchor - 1 - i),
+        ),
+      ),
+      SliverPadding(
+        key: ValueKey(('older', start)),
+        padding: EdgeInsets.only(
+          top: _gap + MediaQuery.paddingOf(context).top,
+          bottom: anchor == 0 ? _gap : 0,
+        ),
+        sliver: SliverList.builder(
+          itemCount: count - anchor,
+          itemBuilder: (context, i) => itemBuilder(context, anchor + i),
+        ),
+      ),
+    ],
+  );
+}
 
 class _HighlightWrapper extends StatefulWidget {
   const _HighlightWrapper({

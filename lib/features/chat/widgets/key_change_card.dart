@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../data/local/database/contact_key_store.dart';
@@ -65,7 +67,7 @@ class KeyChangeCard extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.only(top: 1),
                     child: Icon(
-                      Icons.shield_outlined,
+                      AppIcons.shield,
                       size: 20,
                       color: t.accentText,
                     ),
@@ -80,8 +82,8 @@ class KeyChangeCard extends StatelessWidget {
                           child: Text(
                             "$name's security code changed",
                             style: TextStyle(
-                              fontSize: 16,
-                              height: 22 / 16,
+                              fontSize: AppType.body,
+                              height: 22 / AppType.body,
                               fontWeight: FontWeight.w600,
                               color: t.ink,
                             ),
@@ -89,13 +91,13 @@ class KeyChangeCard extends StatelessWidget {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          'This happens when $name reinstalls kuch bhi or '
-                          'starts fresh. It can also mean someone else is '
-                          'trying to read this chat. Compare codes before you '
-                          'send.',
+                          'This usually means $name reinstalled Kuch Bhi or '
+                          'changed phones. It can also mean someone else is '
+                          'trying to read this chat. Compare codes with $name '
+                          'before you send anything.',
                           style: TextStyle(
-                            fontSize: 13,
-                            height: 18 / 13,
+                            fontSize: AppType.footnote,
+                            height: 18 / AppType.footnote,
                             color: t.inkSoft,
                           ),
                         ),
@@ -134,15 +136,14 @@ String? blockedComposerText({
   required bool p4Raised,
   required String name,
 }) {
-  if (pin?.idState == IdState.unconfirmed) {
-    return "Verify $name's security code to send";
-  }
+  // Checking the code settles both states (identityService.verifyInPerson).
+  final check = "Check $name's security code to send messages";
+  if (pin?.idState == IdState.unconfirmed) return check;
   if (!p4Raised) return null;
-  if (pin == null || !pin.hasIdentity) return 'Waiting for $name to update';
-  if (pin.idState == IdState.quiet) {
-    return 'Waiting for $name to confirm their security code';
+  if (pin == null || !pin.hasIdentity) {
+    return 'You can send messages once $name updates Kuch Bhi';
   }
-  return null;
+  return pin.idState == IdState.quiet ? check : null;
 }
 
 /// Takes the composer's place while [blockedComposerText] says so. A tap
@@ -160,30 +161,42 @@ class BlockedComposer extends StatelessWidget {
       top: false,
       child: Semantics(
         button: true,
-        child: InkWell(
-          key: const ValueKey('blocked-composer'),
-          onTap: onTap,
-          borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
-          child: Container(
-            margin: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            decoration: BoxDecoration(
-              color: t.surface,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+          // C18: the ripple is the card itself, not the margin around it.
+          child: Material(
+            color: t.surface,
+            shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
-              border: Border.all(color: t.line),
+              side: BorderSide(color: t.line),
             ),
-            child: Row(
-              children: [
-                Icon(Icons.shield_outlined, size: 20, color: t.accentText),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    text,
-                    style: TextStyle(fontSize: 15, height: 20 / 15, color: t.ink),
-                  ),
+            child: InkWell(
+              key: const ValueKey('blocked-composer'),
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 17,
+                  vertical: 15,
                 ),
-                Icon(Icons.chevron_right, size: 20, color: t.inkSoft),
-              ],
+                child: Row(
+                  children: [
+                    Icon(AppIcons.shield, size: 20, color: t.accentText),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        text,
+                        style: TextStyle(
+                          fontSize: AppType.subheadline,
+                          height: 20 / AppType.subheadline,
+                          color: t.ink,
+                        ),
+                      ),
+                    ),
+                    Icon(AppIcons.chevronRight, size: 20, color: t.inkSoft),
+                  ],
+                ),
+              ),
             ),
           ),
         ),

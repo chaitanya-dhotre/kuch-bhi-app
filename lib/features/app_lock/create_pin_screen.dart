@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/theme/app_type.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/widgets/app_button.dart';
 import '../../core/widgets/app_toast.dart';
-import '../../core/widgets/page_app_bar.dart';
+import '../../core/widgets/floating.dart';
 import 'app_lock_controller.dart';
 import 'app_lock_platform.dart';
 import 'widgets/pin_pad.dart';
@@ -52,13 +53,9 @@ class _CreatePinScreenState extends ConsumerState<CreatePinScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: context.t.bg,
-      appBar: pageAppBar(
-        context,
-        widget.changeOnly ? 'Change PIN' : 'Create PIN',
-      ),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
+      body: FloatingPage(
+        title: widget.changeOnly ? 'Change PIN' : 'Create PIN',
+        child: PinPage(
           child: PinCreationFlow(
             changeOnly: widget.changeOnly,
             onSaved: _saveAndReport,
@@ -187,11 +184,8 @@ class _PinCreationFlowState extends ConsumerState<PinCreationFlow> {
 
     return WillPopScope(
       onWillPop: _handleBack,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (_step < 2)
-            PinPad(
+      child: _step < 2
+          ? PinPad(
               key: ValueKey(_step),
               title: title,
               body: body,
@@ -199,41 +193,43 @@ class _PinCreationFlowState extends ConsumerState<PinCreationFlow> {
               enabled: !_saving,
               onCompleted: _step == 0 ? _first : _confirm,
             )
-          else ...[
-            Semantics(
-              header: true,
-              child: Text(
-                title,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 24,
-                  height: 30 / 24,
-                  fontWeight: FontWeight.w700,
-                  color: context.t.ink,
+          : Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Semantics(
+                  header: true,
+                  child: Text(
+                    title,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: AppType.title1,
+                      height: 34 / AppType.title1,
+                      fontWeight: FontWeight.w700,
+                      color: context.t.ink,
+                    ),
+                  ),
                 ),
-              ),
+                const SizedBox(height: 6),
+                Text(
+                  body,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: AppType.subheadline, color: context.t.inkSoft),
+                ),
+                const SizedBox(height: 28),
+                AppButton(
+                  expanded: true,
+                  busy: _saving,
+                  onPressed: _saving ? null : _useBiometrics,
+                  child: const Text('Use fingerprint or face'),
+                ),
+                AppButton(
+                  variant: AppButtonVariant.text,
+                  onPressed: _saving ? null : () => _save(false),
+                  child: const Text('Not now'),
+                ),
+              ],
             ),
-            const SizedBox(height: 6),
-            Text(
-              body,
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 15, color: context.t.inkSoft),
-            ),
-            const SizedBox(height: 28),
-            AppButton(
-              expanded: true,
-              busy: _saving,
-              onPressed: _saving ? null : _useBiometrics,
-              child: const Text('Use fingerprint or face'),
-            ),
-            AppButton(
-              variant: AppButtonVariant.text,
-              onPressed: _saving ? null : () => _save(false),
-              child: const Text('Not now'),
-            ),
-          ],
-        ],
-      ),
     );
   }
 }

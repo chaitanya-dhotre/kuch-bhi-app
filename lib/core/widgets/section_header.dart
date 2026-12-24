@@ -1,16 +1,30 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/tokens.dart';
+import '../theme/app_type.dart';
 
 class SectionHeader extends StatelessWidget {
-  const SectionHeader(this.title, {super.key, this.count});
+  const SectionHeader(
+    this.title, {
+    super.key,
+    this.count,
+    this.top = 24,
+    this.start = 16,
+  });
   final String title;
   final int? count;
+
+  /// The room above; less under a search field than between two groups.
+  final double top;
+
+  /// 28 where the list has no padding of its own, so that every page's labels
+  /// start in one line with Settings and Home.
+  final double start;
 
   @override
   Widget build(BuildContext context) {
     final t = context.t;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
+      padding: EdgeInsets.fromLTRB(start, top, 16, 8),
       child: Align(
         alignment: Alignment.centerLeft,
         child: Row(
@@ -21,11 +35,11 @@ class SectionHeader extends StatelessWidget {
               child: Text(
                 title,
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: AppType.caption2,
                   fontWeight: FontWeight.w600,
-                  height: 1.27,
+                  height: 14 / AppType.caption2,
                   letterSpacing: .1,
-                  color: t.inkFaint,
+                  color: t.inkSoft,
                 ),
               ),
             ),
@@ -42,9 +56,9 @@ class SectionHeader extends StatelessWidget {
                 child: Text(
                   '$count',
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: AppType.caption2,
                     fontWeight: FontWeight.w600,
-                    height: 1.27,
+                    height: 14 / AppType.caption2,
                     color: t.inkSoft,
                   ),
                 ),

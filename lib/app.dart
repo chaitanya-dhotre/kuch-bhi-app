@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'core/constants/app_constants.dart';
@@ -17,6 +18,7 @@ import 'features/settings/providers/theme_provider.dart';
 import 'infrastructure/repositories/message_repository_impl.dart';
 import 'services/history_backup_service.dart';
 import 'services/presence_service.dart';
+import 'services/sending_service.dart';
 import 'services/share_in_service.dart';
 
 /// B (2026-10-14): which lifecycle signal purges the decrypted-body cache.
@@ -78,6 +80,7 @@ class _KuchBhiAppState extends ConsumerState<KuchBhiApp>
       ref.read(messageRepositoryProvider).resyncOnResume();
       ref.read(authProvider.notifier).refreshSessionThrottled();
       ref.read(shareInServiceProvider).start(); // 12.1 B1
+      ref.read(sendingMonitorProvider); // D8: watches from here on
     });
   }
 
@@ -98,6 +101,7 @@ class _KuchBhiAppState extends ConsumerState<KuchBhiApp>
     switch (state) {
       case AppLifecycleState.resumed:
         ref.read(appLockProvider.notifier).onResumed(now);
+        ref.read(sendingMonitorProvider).onAppSeen();
         // App foregrounded — re-establish online status.
         // The active ChatScreen (if any) will call enterChat() itself
         // via its own WidgetsBindingObserver.
@@ -117,6 +121,7 @@ class _KuchBhiAppState extends ConsumerState<KuchBhiApp>
         ref.read(historyBackupServiceProvider).start();
       case AppLifecycleState.hidden:
         ref.read(appLockProvider.notifier).onHidden(now);
+        ref.read(sendingMonitorProvider).onAppLeft();
       case AppLifecycleState.inactive:
       case AppLifecycleState.paused:
         // App backgrounded or about to be killed.
@@ -156,16 +161,15 @@ class _KuchBhiAppState extends ConsumerState<KuchBhiApp>
         (ref.watch(fontFamilyProvider).valueOrNull ?? AppFont.system)
             .fontFamily;
 
-    // AMOLED is a dark variant selected via darkTheme + forced dark mode.
-    final darkTheme = themeMode == AppThemeMode.amoled
-        ? warmPopDark(amoled: true, fontFamily: fontFamily)
-        : warmPopDark(fontFamily: fontFamily);
+    final darkTheme = warmPopDark(
+      amoled: ref.watch(blackThemeProvider).valueOrNull ?? false,
+      fontFamily: fontFamily,
+    );
 
     final flutterThemeMode = switch (themeMode) {
       AppThemeMode.system => ThemeMode.system,
       AppThemeMode.light  => ThemeMode.light,
       AppThemeMode.dark   => ThemeMode.dark,
-      AppThemeMode.amoled => ThemeMode.dark,
     };
 
     return MaterialApp.router(
@@ -178,7 +182,17 @@ class _KuchBhiAppState extends ConsumerState<KuchBhiApp>
       themeAnimationDuration: WarmPopTokens.motionBase,
       themeAnimationCurve:    WarmPopTokens.curveMove,
       routerConfig: router,
-      builder: (context, child) => LockOverlay(child: child!),
+      // C5: both pages are part-transparent halfway through a page change.
+      // Without this the black window showed through: a grey flash.
+      // The system bars follow the theme on every page that says nothing, or
+      // the viewer's white icons stay on after it.
+      builder: (context, child) => AnnotatedRegion<SystemUiOverlayStyle>(
+        value: systemBarsFor(Theme.of(context).brightness),
+        child: ColoredBox(
+          color: context.t.bg,
+          child: LockOverlay(child: child!),
+        ),
+      ),
     );
   }
 }

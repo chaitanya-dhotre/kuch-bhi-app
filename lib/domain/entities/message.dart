@@ -57,4 +57,20 @@ class Message {
   bool get isDelivered => status == 'delivered';
   bool get isRead      => status == 'read';
   bool get isFailed    => status == 'failed';
+
+  Object get _all => (
+    (localId, serverId, conversationId, senderId, type, decryptedBody),
+    (replyToId, isDeletedForEveryone, isDeletedForMe, isPinned, isStarred),
+    (status, createdAt, mediaId, decryptState, ciphertextLength),
+    (albumId, albumIndex, decryptReason),
+  );
+
+  /// By value: a database write elsewhere sends the same rows again, and an
+  /// unchanged row must not redraw its bubble.
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) || other is Message && other._all == _all;
+
+  @override
+  int get hashCode => _all.hashCode;
 }

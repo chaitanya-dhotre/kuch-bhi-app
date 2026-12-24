@@ -17,6 +17,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
 import android.view.WindowManager
+import io.flutter.embedding.android.FlutterFragment
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -37,11 +38,35 @@ class MainActivity : FlutterFragmentActivity() {
         // Recreated after process death or a config change: the old share
         // would come back without LAUNCHED_FROM_HISTORY.
         if (savedInstanceState != null) intent = Intent(Intent.ACTION_MAIN)
+        // Before the new engine opens the same database.
+        Sending.dropKept()
         super.onCreate(savedInstanceState)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        Sending.onAppVisible(applicationContext)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) Sending.onAppLeft(applicationContext)
+    }
+
+    // Swiped away or closed while something is being sent (round 2 D8): the
+    // fragment lets go of its engine instead of ending it.
+    override fun onDestroy() {
+        if (!isChangingConfigurations && Sending.keep(flutterEngine)) {
+            supportFragmentManager.fragments.filterIsInstance<FlutterFragment>().forEach {
+                it.arguments?.putBoolean("destroy_engine_with_fragment", false)
+            }
+        }
+        super.onDestroy()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        Sending.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         // Recovery key copy: Flutter's Clipboard can't mark a clip sensitive,
         // and keyboards (Gboard, Samsung) keep unmarked clips in their history.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "kuch_bhi/clipboard")
@@ -94,6 +119,24 @@ class MainActivity : FlutterFragmentActivity() {
                     "elapsedRealtime" -> result.success(SystemClock.elapsedRealtime())
                     else -> result.notImplemented()
                 }
+            }
+        // The photo viewer draws under the front camera too. By default Android
+        // cuts that strip off the window while the system bars are hidden, and
+        // the photo jumps.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "kuch_bhi/window")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "useWholeScreen") return@setMethodCallHandler result.notImplemented()
+                if (Build.VERSION.SDK_INT >= 28) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            if (call.arguments == true) {
+                                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                            } else {
+                                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                            }
+                    }
+                }
+                result.success(null)
             }
         // Share into the app (12.1): links + names first, a copy only after
         // a chat is picked. Never log a URI, name, size or the shared text.

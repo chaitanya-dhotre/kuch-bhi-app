@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../services/app_config_service.dart';
@@ -35,7 +36,7 @@ class UpdateRequiredScreen extends ConsumerWidget {
                     Text(
                       text,
                       textAlign: TextAlign.center,
-                      style: TextStyle(color: t.inkSoft, fontSize: 15),
+                      style: TextStyle(color: t.inkSoft, fontSize: AppType.subheadline),
                     ),
                   ],
                   const SizedBox(height: 24),

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:cryptography/cryptography.dart' show Sha256;
@@ -16,6 +18,7 @@ import '../core/constants/app_constants.dart';
 import '../core/network/pocketbase_client.dart';
 import 'encryption_service.dart';
 import 'upload_progress.dart';
+import 'video_plan.dart';
 
 /// Info about a decrypted (or legacy plaintext) media file on local disk.
 class LocalMediaFile {
@@ -55,6 +58,11 @@ bool mediaTooBig(File file) =>
     file.existsSync() &&
     file.lengthSync() > AppConstants.maxFileSizeMb * 1024 * 1024;
 
+/// Android's encoder stopped halfway; a new try can go through.
+class VideoStuck implements Exception {
+  const VideoStuck();
+}
+
 class MediaUploadService {
   MediaUploadService(
     this._pbClient,
@@ -68,6 +76,9 @@ class MediaUploadService {
   final ImageCompressor? imageCompressor;
   final Future<Directory> Function()? temporaryDirectoryProvider;
   PocketBase get _pb => _pbClient.pb;
+
+  /// In every made file's name: several are made in the same millisecond.
+  static int _made = 0;
 
   /// Retention per bible §11: expires_at is set at upload time by type+quality.
   static DateTime retentionExpiry(String mediaType, String quality) {
@@ -99,8 +110,14 @@ class MediaUploadService {
     List<int>? nonce,
   }) async {
     final res = await _encryption.encryptBytes(bytes, key, nonce: nonce);
-    final ct = base64Decode(res.ciphertext);
-    return UploadCipher(ct, base64Decode(res.iv), sha256Hex(ct));
+    // Not on the main thread: a big video would freeze the screen.
+    final (ct, sha) = await compute(_bytesAndHash, res.ciphertext);
+    return UploadCipher(ct, base64Decode(res.iv), sha);
+  }
+
+  static (Uint8List, String) _bytesAndHash(String ciphertext) {
+    final ct = base64Decode(ciphertext);
+    return (ct, sha256Hex(ct));
   }
 
   static String sha256Hex(List<int> bytes) => Sha256()
@@ -222,7 +239,7 @@ class MediaUploadService {
       CompressFormat.webp => 'webp',
       _ => 'jpg',
     };
-    final outPath = '${tmpDir.path}/img_${quality}_$ts.$extension';
+    final outPath = '${tmpDir.path}/img_${quality}_${ts}_${_made++}.$extension';
 
     final minSide = quality == 'high' ? 2560 : 1280;
     final compQuality = quality == 'high' ? 90 : 60;
@@ -311,7 +328,7 @@ class MediaUploadService {
   Future<File> generateImageThumbnail(File image) async {
     final tmpDir = await getTemporaryDirectory();
     final ts = DateTime.now().millisecondsSinceEpoch;
-    final outPath = '${tmpDir.path}/thumb_$ts.jpg';
+    final outPath = '${tmpDir.path}/thumb_${ts}_${_made++}.jpg';
 
     final result = await FlutterImageCompress.compressAndGetFile(
       image.absolute.path,
@@ -405,35 +422,103 @@ class MediaUploadService {
 
   // ── Video ──────────────────────────────────────────────────────
 
-  /// Compresses a video to the specified quality preset.
+  /// Shrinks a video to [step]. [original] is kept: a smaller step may follow.
   Future<File> compressVideo(
     File original,
-    String quality, {
+    VideoStep step, {
     int? startTime,
     int? endTime,
     int? sourceDuration,
+    void Function(double progress)? onProgress,
   }) async {
-    final videoQuality = quality == 'high'
-        ? VideoQuality
-              .Res1920x1080Quality // 1080p
-        : VideoQuality.Res1280x720Quality; // 720p
-
-    final info = await VideoCompress.compressVideo(
-      original.absolute.path,
-      quality: videoQuality,
-      deleteOrigin: true,
-      includeAudio: true,
-      startTime: startTime,
-      // Android Transcoder treats duration as time cut from the END.
-      duration: startTime == null || endTime == null || sourceDuration == null
-          ? null
-          : sourceDuration - endTime,
-    );
-
-    if (info == null || info.file == null) {
-      throw Exception('Video compression failed');
+    final given = _givenUp = Completer<Never>();
+    given.future.ignore(); // a cancel can come before anyone listens
+    Timer? silence;
+    void heard() {
+      silence?.cancel();
+      silence = Timer(videoSilence, () => _giveUp(given, const VideoStuck()));
     }
-    return info.file!;
+
+    final sub = VideoCompress.compressProgress$.subscribe((percent) {
+      heard();
+      onProgress?.call(percent / 100);
+    });
+    try {
+      // One at a time, so anything there is left from a hang or a kill.
+      await clearVideoScratch();
+      if (given.isCompleted) return await given.future;
+      heard();
+      final run = VideoCompress.compressVideo(
+        original.absolute.path,
+        quality: step.quality,
+        deleteOrigin: false,
+        includeAudio: true,
+        startTime: startTime,
+        // Android Transcoder treats duration as time cut from the END.
+        duration: startTime == null || endTime == null || sourceDuration == null
+            ? null
+            : math.max(0, sourceDuration - endTime),
+      );
+      final info = await Future.any([run, given.future]);
+      if (info == null || info.file == null) {
+        throw Exception('Video compression failed');
+      }
+      return info.file!;
+    } finally {
+      silence?.cancel();
+      if (identical(_givenUp, given)) _givenUp = null;
+      sub.unsubscribe();
+    }
+  }
+
+  /// Android's encoder can hang for good: leaving the app does it on
+  /// Android 17's preview. Its progress comes several times a second.
+  @visibleForTesting
+  static Duration videoSilence = const Duration(seconds: 15);
+
+  Completer<Never>? _givenUp;
+
+  void _giveUp(Completer<Never> run, Object why) {
+    if (run.isCompleted) return;
+    run.completeError(why);
+    unawaited(VideoCompress.cancelCompression().then((_) async {
+      // The half-made file goes; a next video clears up by itself.
+      if (_givenUp == null) await clearVideoScratch();
+    }));
+    // A hung one never answers, and the plugin would refuse the next video.
+    // ignore: invalid_use_of_protected_member
+    VideoCompress.setProcessingStatus(false);
+  }
+
+  void cancelVideo() {
+    if (_givenUp case final run?) _giveUp(run, const UploadCancelled());
+  }
+
+  /// Half-made and left-over results. Not the plugin's own `deleteAllCache`:
+  /// it answers twice, which crashes the app.
+  static Future<void> clearVideoScratch() async {
+    try {
+      final files = await getExternalStorageDirectory();
+      if (files == null) return;
+      final dir = Directory('${files.path}/video_compress');
+      if (!await dir.exists()) return;
+      await for (final f in dir.list()) {
+        await f.delete(recursive: true);
+      }
+    } catch (e) {
+      debugPrint('[Media] video scratch not cleared: ${e.runtimeType}');
+    }
+  }
+
+  /// A video's length in whole seconds and its size (which can lie on its
+  /// side, see `uprightLike`).
+  Future<({int seconds, int? width, int? height})> videoInfo(File video) async {
+    final info = await VideoCompress.getMediaInfo(video.path);
+    return (
+      seconds: (info.duration ?? 0) ~/ 1000,
+      width: info.width,
+      height: info.height,
+    );
   }
 
   /// Generates a thumbnail from a video file.
@@ -455,7 +540,7 @@ class MediaUploadService {
     if (thumbBytes != null && thumbBytes.isNotEmpty) {
       final tmpDir = await getTemporaryDirectory();
       final ts = DateTime.now().millisecondsSinceEpoch;
-      final outPath = '${tmpDir.path}/vthumb_$ts.jpg';
+      final outPath = '${tmpDir.path}/vthumb_${ts}_${_made++}.jpg';
       final file = File(outPath);
       await file.writeAsBytes(thumbBytes);
       return file;

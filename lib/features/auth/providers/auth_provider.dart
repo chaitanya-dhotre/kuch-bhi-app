@@ -37,8 +37,7 @@ class AuthError           extends AuthState {
 enum AuthAction { signIn, google, register, reset }
 
 const kUsernameTakenCopy = 'That username is taken.';
-const kEmailTakenCopy =
-    'An account with this email already exists. Sign in, or reset your password.';
+const kEmailTakenCopy = 'This email has an account. Sign in instead.';
 
 // Email spec A1 / A4 copy.
 const kNotConfirmedCopy = 'Not confirmed yet. Open the link in the email first.';
@@ -288,9 +287,12 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
   /// F7: best effort; the next Google tap shows the account chooser.
   Future<void> forgetGoogleAccount() => _repo.forgetGoogleAccount();
 
-  Future<void> signOut() async {
-    await _repo.signOut();
+  /// False: the newest messages aren't backed up and nothing was cleared;
+  /// ask again, then pass [force].
+  Future<bool> signOut({bool force = false}) async {
+    if (!await _repo.signOut(force: force)) return false;
     state = const AsyncData(AuthUnauthenticated());
+    return true;
   }
 
   /// Account deletion A5: null once the account is gone and this phone is

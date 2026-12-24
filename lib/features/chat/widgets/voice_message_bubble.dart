@@ -1,10 +1,13 @@
 import 'dart:async';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../voice_body.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 
+import '../../../core/constants/app_strings.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/format_utils.dart';
 import '../../../core/utils/media_utils.dart';
@@ -16,6 +19,7 @@ import '../providers/chat_provider.dart';
 import 'expiry_badge.dart';
 import 'media_upload_disc.dart';
 import 'voice_waveform.dart';
+import 'why_sheet.dart';
 
 class VoiceMessageBubble extends ConsumerStatefulWidget {
   const VoiceMessageBubble({
@@ -168,13 +172,9 @@ class _VoiceMessageBubbleState extends ConsumerState<VoiceMessageBubble> {
         ? '0:00'
         : body.duration;
 
-    // Purged on the server for sure: no download, no retry.
-    final gone = isPastRetention('voice', widget.createdAt);
-    final mediaAsync = gone
-        ? const AsyncData(null)
-        : ref.watch(
-            mediaFileProvider(MediaRef(widget.conversationId, widget.serverId)),
-          );
+    final mediaAsync = ref.watch(
+      mediaFileProvider(MediaRef(widget.conversationId, widget.serverId)),
+    );
     final blobStatus = ref
         .watch(
           mediaBlobStatusProvider(
@@ -185,52 +185,37 @@ class _VoiceMessageBubbleState extends ConsumerState<VoiceMessageBubble> {
     final online = ref.watch(isOnlineProvider).valueOrNull ?? true;
     // A failed load cannot be retried offline; reconnect re-enables the tap.
     final retryOffline = _hasError && !online;
-    final expiresAt = mediaAsync.valueOrNull?.expiresAt;
+    // C10: a note that loaded is on the phone, so it plays whatever its date.
     final expired =
-        gone || isExpired(expiresAt) || blobStatus == MediaBlobStatus.expired;
-    final badgeText = compactExpiryLabel(expiresAt);
+        blobStatus == MediaBlobStatus.expired ||
+        (!mediaAsync.isLoading &&
+            mediaAsync.valueOrNull == null &&
+            isPastRetention('voice', widget.createdAt));
+
+    final soft = ChatBubbleFrame.softInk(context, isMine: widget.isMine);
 
     // ── Expired state ───────────────────────────────────────
-    if (blobStatus == MediaBlobStatus.deadLink ||
+    final locked =
         blobStatus == MediaBlobStatus.cantDecrypt ||
-        expired) {
-      final caption = blobStatus == MediaBlobStatus.cantDecrypt
-          ? kMediaCantDecrypt
-          : blobStatus == MediaBlobStatus.deadLink
-          ? kMediaNoLongerAvailable
-          : kMediaExpired;
+        blobStatus == MediaBlobStatus.failedCheck;
+    if (locked || blobStatus == MediaBlobStatus.deadLink || expired) {
       return ChatBubbleFrame(
         isMine: widget.isMine,
         runStart: widget.runStart,
         width: width,
         padding: ChatBubbleGeometry.attachmentPadding,
-        child: Row(
-          children: [
-            SizedBox.square(
-              dimension: ChatBubbleGeometry.leadingSize,
-              child: Icon(
-                blobStatus == MediaBlobStatus.cantDecrypt
-                    ? Icons.lock_outline
-                    : expired
-                    ? Icons.timer_off_outlined
-                    : Icons.info_outline,
-                color: t.inkSoft,
-                size: 20,
+        child: locked
+            ? MediaEndedNote.locked(
+                kMediaRowVoiceLabel,
+                failedCheck: blobStatus == MediaBlobStatus.failedCheck,
+                inline: true,
+                ink: soft,
+              )
+            : MediaEndedNote.gone(
+                kMediaRowVoiceLabel,
+                inline: true,
+                ink: soft,
               ),
-            ),
-            const SizedBox(width: 10),
-            Flexible(
-              child: Text(
-                caption,
-                style: TextStyle(
-                  color: t.inkSoft,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        ),
       );
     }
 
@@ -283,10 +268,10 @@ class _VoiceMessageBubbleState extends ConsumerState<VoiceMessageBubble> {
                           )
                         : Icon(
                             _hasError
-                                ? Icons.error_outline
+                                ? AppIcons.error
                                 : _isPlaying
-                                ? Icons.pause
-                                : Icons.play_arrow,
+                                ? AppIcons.pause
+                                : AppIcons.play,
                             key: ValueKey((_hasError, _isPlaying)),
                             color: t.onAccent,
                             size: 24,
@@ -306,106 +291,100 @@ class _VoiceMessageBubbleState extends ConsumerState<VoiceMessageBubble> {
       runStart: widget.runStart,
       width: width,
       padding: ChatBubbleGeometry.attachmentPadding,
-      child: Stack(
-        clipBehavior: Clip.none,
+      child: Row(
         children: [
-          Row(
-            children: [
-              lead,
-              const SizedBox(width: 10),
-              // Offline after a failed load: the hint takes the bars' place,
-              // so it wraps instead of overflowing at large text.
-              if (retryOffline)
-                Expanded(
+          lead,
+          const SizedBox(width: 10),
+          // Offline after a failed load: the hint takes the bars' place,
+          // so it wraps instead of overflowing at large text.
+          if (retryOffline)
+            Expanded(
+              child: Text(
+                kOfflineActionHint,
+                style: TextStyle(
+                  fontSize: AppType.footnote,
+                  height: 18 / AppType.footnote,
+                  color: soft,
+                ),
+              ),
+            )
+          else ...[
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, box) => GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapDown: (d) =>
+                      _seekTo(d.localPosition.dx, box.maxWidth),
+                  onHorizontalDragUpdate: (d) =>
+                      _seekTo(d.localPosition.dx, box.maxWidth),
+                  // C9: while playing, the fill glides (linear) between
+                  // position ticks; a seek jumps.
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween(end: progress),
+                    duration: _isPlaying
+                        ? motionOf(context, WarmPopTokens.motionEnter)
+                        : Duration.zero,
+                    builder: (context, p, _) => VoiceWaveform(
+                      key: const ValueKey('voice-bubble-wave'),
+                      levels: levels,
+                      bars: kVoiceBubbleBars,
+                      height: 28,
+                      progress: p,
+                      restAlpha: 0.3,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              displayDuration,
+              style: TextStyle(
+                fontSize: AppType.footnote,
+                height: 18 / AppType.footnote,
+                color: soft,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+          // E3: speed only while playing.
+          if (_isPlaying) ...[
+            const SizedBox(width: 6),
+            // C9: the speed chip fades in when playback starts.
+            TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: 1),
+              duration: motionOf(context, WarmPopTokens.motionFast),
+              builder: (context, o, child) =>
+                  Opacity(opacity: o, child: child),
+              child: Semantics(
+              button: true,
+              label: 'Playback speed',
+              child: GestureDetector(
+                onTap: _cycleSpeed,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: t.ink.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(
+                      WarmPopTokens.radiusPill,
+                    ),
+                  ),
                   child: Text(
-                    kOfflineActionHint,
+                    '${_speed == _speed.truncateToDouble() ? _speed.toInt() : _speed}×',
                     style: TextStyle(
-                      fontSize: 13,
-                      height: 18 / 13,
-                      color: t.inkSoft,
-                    ),
-                  ),
-                )
-              else ...[
-                Expanded(
-                  child: LayoutBuilder(
-                    builder: (context, box) => GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTapDown: (d) =>
-                          _seekTo(d.localPosition.dx, box.maxWidth),
-                      onHorizontalDragUpdate: (d) =>
-                          _seekTo(d.localPosition.dx, box.maxWidth),
-                      // C9: while playing, the fill glides (linear) between
-                      // position ticks; a seek jumps.
-                      child: TweenAnimationBuilder<double>(
-                        tween: Tween(end: progress),
-                        duration: _isPlaying
-                            ? motionOf(context, WarmPopTokens.motionEnter)
-                            : Duration.zero,
-                        builder: (context, p, _) => VoiceWaveform(
-                          key: const ValueKey('voice-bubble-wave'),
-                          levels: levels,
-                          bars: kVoiceBubbleBars,
-                          height: 28,
-                          progress: p,
-                          restAlpha: 0.3,
-                        ),
-                      ),
+                      fontSize: AppType.caption1,
+                      fontWeight: FontWeight.w600,
+                      color: t.ink,
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                Text(
-                  displayDuration,
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 18 / 13,
-                    color: t.inkSoft,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-              // E3: speed only while playing.
-              if (_isPlaying) ...[
-                const SizedBox(width: 6),
-                // C9: the speed chip fades in when playback starts.
-                TweenAnimationBuilder<double>(
-                  tween: Tween(begin: 0, end: 1),
-                  duration: motionOf(context, WarmPopTokens.motionFast),
-                  builder: (context, o, child) =>
-                      Opacity(opacity: o, child: child),
-                  child: Semantics(
-                  button: true,
-                  label: 'Playback speed',
-                  child: GestureDetector(
-                    onTap: _cycleSpeed,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: t.ink.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(
-                          WarmPopTokens.radiusPill,
-                        ),
-                      ),
-                      child: Text(
-                        '${_speed == _speed.truncateToDouble() ? _speed.toInt() : _speed}×',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: t.ink,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                ),
-              ],
-            ],
-          ),
-          if (badgeText != null) ExpiryBadge(label: badgeText),
+              ),
+            ),
+            ),
+          ],
         ],
       ),
     );

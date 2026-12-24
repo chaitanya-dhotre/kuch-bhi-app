@@ -11,6 +11,10 @@ import 'app_database.dart';
 /// is kept for it.
 const kChainLinePrefix = 'sys_ch_';
 
+/// C13b: this phone's own "You were removed from this group" line. Its text
+/// is a constant, so the id alone brings it back after a restart.
+const kRemovedLinePrefix = 'sys_rm_';
+
 String chainLineId(String conversation, String hash) => '$kChainLinePrefix${conversation}_$hash';
 
 /// (conversation, hash) of a chain line, or null for any other row.

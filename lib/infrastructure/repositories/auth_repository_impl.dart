@@ -105,11 +105,27 @@ class AuthRepositoryImpl implements AuthRepository {
     required this.db,
     required this.storage,
     this.lastBackupUpload,
+    this.oweRestore,
   });
 
-  /// Signal P3: one last history-backup upload before sign-out, bounded
-  /// by the caller (5 s). Account deletion skips it.
-  final Future<void> Function()? lastBackupUpload;
+  /// Signal P3: one last history-backup upload before sign-out, bounded by
+  /// the callee (8 s). False: the wipe would lose message keys. Account
+  /// deletion skips it.
+  final Future<bool> Function()? lastBackupUpload;
+
+  /// Round 2 D7: remembers, past the wipe, that the next sign-in here must
+  /// restore the history backup.
+  final Future<void> Function()? oweRestore;
+
+  @visibleForTesting
+  Future<String?> Function() getPushToken =
+      () => FirebaseMessaging.instance.getToken();
+  @visibleForTesting
+  Future<void> Function() deletePushToken =
+      () => FirebaseMessaging.instance.deleteToken();
+  @visibleForTesting
+  Stream<String> Function() pushTokenRefresh =
+      () => FirebaseMessaging.instance.onTokenRefresh;
 
   final PocketBaseClient pbClient;
   final AppDatabase db;
@@ -553,24 +569,63 @@ class AuthRepositoryImpl implements AuthRepository {
   // ── Sign out ───────────────────────────────────────────────────
 
   @override
-  Future<void> signOut() async {
+  Future<bool> signOut({bool force = false}) async {
+    // Never wipe before this: the wipe deletes the only other copy of the
+    // newest message keys. Nothing waiting = no request (round 2 D7).
+    final upload = lastBackupUpload;
+    if (!force &&
+        upload != null &&
+        !pbClient.sessionEnded.value &&
+        !await upload()) {
+      return false;
+    }
     await _fcmTokenSubscription?.cancel();
     _fcmTokenSubscription = null;
-    // F14: this phone must stop getting the old account's pushes. Best
-    // effort, capped, and before clearAuth (the update needs the session).
+    await _clearPushLater();
+    try {
+      await oweRestore?.call();
+    } catch (e) {
+      debugPrint('[Auth] restore mark failed: $e');
+    }
+    await _wipeLocal();
+    return true;
+  }
+
+  /// The clean-up of the last sign-out's push token while it still runs.
+  Future<void>? _pushCleanup;
+  @visibleForTesting
+  Duration pushCleanupWait = kAuthNetworkTimeout;
+
+  /// F14: this phone must stop getting the old account's pushes. Best effort
+  /// and not waited for (D7), so the old login goes along explicitly: the
+  /// SDK would attach whatever login is stored when the request starts.
+  Future<void> _clearPushLater() async {
     final userId =
         await db.settingsDao.getSetting(AppSettingsKeys.currentUserId);
-    await Future.wait([
-      if (userId != null && userId.isNotEmpty && pbClient.isAuthenticated)
-        _bestEffort('clear fcm_token', () => _pb
-            .collection('users')
-            .update(userId, body: {'fcm_token': ''})),
-      _bestEffort(
-          'deleteToken', () => FirebaseMessaging.instance.deleteToken()),
-      if (lastBackupUpload != null && pbClient.isAuthenticated)
-        lastBackupUpload!(),
-    ]);
-    await _wipeLocal();
+    final token = _pb.authStore.token;
+    Future<void> quiet(String what, Future<Object?> Function() call) async {
+      try {
+        await call();
+      } catch (e) {
+        debugPrint('[Auth] sign-out $what failed: $e');
+      }
+    }
+
+    late final Future<void> work;
+    Future<void> run() async {
+      await Future.wait([
+        if (userId != null &&
+            userId.isNotEmpty &&
+            pbClient.isAuthenticated &&
+            !pbClient.sessionEnded.value)
+          quiet('clear fcm_token', () => _pb.collection('users').update(userId,
+              body: {'fcm_token': ''}, headers: {'Authorization': token})),
+        quiet('deleteToken', () async => deletePushToken()),
+      ]);
+      if (identical(_pushCleanup, work)) _pushCleanup = null;
+    }
+
+    _pushCleanup = work = run();
   }
 
   /// B1: the next sign-in must start CLEAN — wipe every table (messages,
@@ -688,7 +743,7 @@ class AuthRepositoryImpl implements AuthRepository {
     await _fcmTokenSubscription?.cancel();
     _fcmTokenSubscription = null;
     await _bestEffort(
-        'deleteToken', () => FirebaseMessaging.instance.deleteToken());
+        'deleteToken', () async => deletePushToken());
     await _wipeLocal(dropKeyPair: true);
     await forgetGoogleAccount();
   }
@@ -744,25 +799,57 @@ class AuthRepositoryImpl implements AuthRepository {
 
     _ensureFcmTokenListener();
 
-    // Register FCM token with server.
+    final cleanup = _pushCleanup;
+    if (cleanup == null) {
+      await _registerPush(user.id);
+    } else {
+      unawaited(_registerPushAfter(cleanup, user.id));
+    }
+
+    // Generate encryption key pair if this is a new device.
+    await _initEncryptionKeys(user.id, newAccount: newAccount);
+  }
+
+  /// Registers this phone's push token with the server. [force]: also when
+  /// it looks unchanged.
+  Future<void> _registerPush(String userId, {bool force = false}) async {
     try {
-      final fcmToken = await FirebaseMessaging.instance.getToken();
+      final fcmToken = await getPushToken();
       if (fcmToken != null && fcmToken.isNotEmpty) {
         final lastToken = await db.settingsDao.getSetting('last_fcm_token');
-        if (fcmToken != lastToken) {
-          await _pb.collection('users').update(user.id, body: {
+        if (force || fcmToken != lastToken) {
+          await _pb.collection('users').update(userId, body: {
             'fcm_token': fcmToken,
           }).timeout(kAuthNetworkTimeout);
           await db.settingsDao.setSetting('last_fcm_token', fcmToken);
-          debugPrint('[FCM] Token registered for user ${user.id}');
+          debugPrint('[FCM] Token registered for user $userId');
         }
       }
     } catch (e) {
       debugPrint('[FCM] Token registration failed: $e');
     }
+  }
 
-    // Generate encryption key pair if this is a new device.
-    await _initEncryptionKeys(user.id, newAccount: newAccount);
+  /// Signed in again while the last sign-out's clean-up still runs: its late
+  /// clear or token delete would undo a registration made before it, and the
+  /// account would silently get no notifications. So register after it, and
+  /// on a clean-up that hangs, now and again after it.
+  Future<void> _registerPushAfter(Future<void> cleanup, String userId) async {
+    Future<void> register() async {
+      final now =
+          await db.settingsDao.getSetting(AppSettingsKeys.currentUserId);
+      if (now == userId && pbClient.isAuthenticated) {
+        await _registerPush(userId, force: true);
+      }
+    }
+
+    try {
+      await cleanup.timeout(pushCleanupWait);
+    } on TimeoutException {
+      await register();
+      await cleanup;
+    }
+    await register();
   }
 
   @override
@@ -924,7 +1011,7 @@ class AuthRepositoryImpl implements AuthRepository {
 
   void _ensureFcmTokenListener() {
     if (_fcmTokenSubscription != null) return;
-    _fcmTokenSubscription = FirebaseMessaging.instance.onTokenRefresh.listen(
+    _fcmTokenSubscription = pushTokenRefresh().listen(
       (token) {
         updateFcmToken(token);
       },
@@ -1010,5 +1097,6 @@ final authRepositoryProvider = Provider<AuthRepository>((ref) {
     storage:  ref.read(secureStorageProvider),
     lastBackupUpload: () =>
         ref.read(historyBackupServiceProvider).lastUpload(),
+    oweRestore: () => ref.read(historyBackupServiceProvider).oweRestore(),
   );
 });

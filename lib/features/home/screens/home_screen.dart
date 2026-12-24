@@ -8,16 +8,19 @@ import 'package:go_router/go_router.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/constants/app_strings.dart';
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_badge.dart';
+import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_sheet.dart';
 import '../../../core/widgets/menu_card.dart';
 import '../../../core/widgets/change_motion.dart';
 import '../../../core/widgets/chat_tile.dart';
 import '../../../core/widgets/empty_state.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../core/widgets/skeleton.dart';
 import '../../../core/widgets/status_banner.dart';
 import '../../../data/local/database/app_database.dart';
@@ -29,12 +32,16 @@ import '../../../services/identity_service.dart' show OwnIdentityStatus, kOwnPre
 import '../../../services/signal_providers.dart';
 import '../../../services/history_backup_service.dart'
     show kHistoryPromptShown;
+import '../../chat/providers/chat_look_provider.dart';
+import '../../chat/providers/chat_provider.dart' show userNameProvider;
 import '../../../features/chat/providers/message_body_provider.dart';
 import '../../../features/chat/widgets/message_body_text.dart';
 import '../../../features/chat/widgets/message_context_menu.dart';
 import '../../../features/chat/widgets/mute_sheet.dart';
 import '../../../features/friend_requests/providers/friend_request_provider.dart';
-import '../../../features/mascot/capy_spots.dart';
+import '../../../features/mascot/capy_look.dart';
+import '../../../features/mascot/capy.dart';
+import '../../../features/mascot/chat_capy_pictures.dart';
 import '../../../features/mascot/offline_bath_banner.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart';
 import '../message_search.dart';
@@ -43,17 +50,8 @@ import '../providers/friends_provider.dart';
 import '../widgets/home_filter_chips.dart';
 import '../widgets/home_search_bar.dart';
 import 'add_friend_screen.dart';
-
-final _groupSenderNameProvider = FutureProvider.autoDispose
-    .family<String?, String>((ref, senderId) async {
-      if (senderId.isEmpty) return null;
-      final user = await ref
-          .read(appDatabaseProvider)
-          .usersDao
-          .getUserById(senderId);
-      final name = user?.displayName.trim();
-      return name == null || name.isEmpty ? null : name;
-    });
+import '../../../core/widgets/first_line_icon.dart';
+import '../../../core/widgets/hit_pad.dart';
 
 /// Gives the app-bar badge a real loading boundary. The underlying count
 /// provider intentionally collapses its two async sources to zero while they
@@ -78,7 +76,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
 
   // Home-chrome H-3: the "+" menu. The layer stays built until the close
   // animation ends.
-  late final AnimationController _menu;
+  late final PopSprings _menu;
   final _plusFocus = FocusNode();
   bool _menuOpen = false;
 
@@ -103,16 +101,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   Map<String, int> _prevSlot = const {};
   int _reorderGen = 0;
 
+  // The rows as last built, by chat id ([_tileOf]).
+  final Map<String, (Object, Widget)> _tiles = {};
+  final _headKey = GlobalKey();
+
   @override
   void initState() {
     super.initState();
     _searchController = TextEditingController();
     _searchFocusNode = FocusNode();
     _scrollController = ScrollController();
-    _menu = AnimationController(vsync: this)
+    _menu = PopSprings(vsync: this)
       ..addStatusListener((s) {
         if (s == AnimationStatus.dismissed && mounted) setState(() {});
       });
+    // Before a chat can open, so its capybara is there on the first frame.
+    ref.read(chatCapyPicturesProvider(CapyLook.current.value));
   }
 
   @override
@@ -128,12 +132,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   }
 
   void _openMenu() {
-    // Reduced motion: a plain 150 ms fade (L7), no scale or stagger.
-    _menu
-      ..duration = MediaQuery.disableAnimationsOf(context)
-          ? WarmPopTokens.motionFast
-          : WarmPopTokens.motionBase
-      ..reverseDuration = WarmPopTokens.motionFast;
+    _menu.still = MediaQuery.disableAnimationsOf(context);
     setState(() => _menuOpen = true);
     _menu.forward();
   }
@@ -279,8 +278,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     // after "Later" a lasting banner leads back to it.
     ref.listen<AsyncValue<HistoryBackupHome>>(historyBackupHomeProvider,
         (_, next) {
-      if (next.valueOrNull != HistoryBackupHome.prompt || !mounted) return;
-      unawaited(_openHistoryPrompt());
+      if (!mounted) return;
+      switch (next.valueOrNull) {
+        case HistoryBackupHome.prompt:
+          unawaited(_openHistoryPrompt(
+              AppRoutes.historyPrompt, kHistoryPromptShown));
+        case HistoryBackupHome.unlock:
+          unawaited(_openHistoryPrompt(
+              AppRoutes.historyUnlock, kHistoryUnlockShown));
+        default:
+      }
     });
     // Signal P4 (§10): switch day waits for the recovery key, with no
     // "Later"; §8: the owner's own key needs the operator, or someone with
@@ -306,78 +313,29 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           ? kOwnPrekeysTampered
           : null,
     };
+    final historyBackup = ref.watch(historyBackupHomeProvider).valueOrNull;
+    final showHistoryLocked = !showBackupBanner &&
+        !showUpgradeBanner &&
+        historyBackup == HistoryBackupHome.locked;
     final showHistoryPaused = !showBackupBanner &&
         !showUpgradeBanner &&
-        ref.watch(historyBackupHomeProvider).valueOrNull ==
-            HistoryBackupHome.paused;
+        historyBackup == HistoryBackupHome.paused;
 
-    final list = RefreshIndicator(
-      color: t.accent,
-      onRefresh: _refreshHome,
-      child: conversationsAsync.when(
-        loading: _buildLoadingSkeleton,
-        error: (error, stackTrace) => _buildErrorState(),
-        data: (allConversations) {
-          final hasRenderableConversations = allConversations.any(
-            (conversation) =>
-                conversation.type != 'direct' || conversation.otherUser != null,
-          );
-          if (friendsAsync.isLoading && !hasRenderableConversations) {
-            return _buildLoadingSkeleton();
-          }
-          return _buildList(
-            allConversations,
-            friendsAsync.valueOrNull ?? const [],
-            friendsHasError: friendsAsync.hasError,
-          );
-        },
-      ),
-    );
-    final searchBar = HomeSearchBar(
-      controller: _searchController,
-      focusNode: _searchFocusNode,
-      onChanged: _handleSearchChanged,
-      onClear: _restoreSearchScroll,
-    );
-    // Bar and menu share this inset so the card lines up with the "+".
-    Widget barSlot(Widget child, {Key? key}) => Positioned(
-      key: key,
-      right: 12,
-      bottom: 0,
-      child: SafeArea(
-        top: false,
-        minimum: const EdgeInsets.only(bottom: 12),
-        child: child,
-      ),
-    );
-    final scaffold = Scaffold(
-      appBar: AppBar(
-        backgroundColor: t.bg,
-        surfaceTintColor: t.bg,
-        elevation: 0,
-        scrolledUnderElevation: 0,
-        title: Text(AppConstants.appName, style: pageTitleStyle(context)),
-        actions: [
-          _RequestsButton(
-            count: pendingCount,
-            onPressed: () => context.push(AppRoutes.friendRequests),
-          ),
-          _ProfileButton(
-            url: user?.avatarUrl,
-            initials: initialsOf(user?.displayName ?? 'K'),
-            onPressed: () => context.push(AppRoutes.profile),
-          ),
-        ],
-      ),
-      body: Column(
+    // What scrolls away with the chats: notices and the filter chips. The
+    // same key in every state of the list, so the chips' pill can glide from
+    // one list to the next.
+    final head = KeyedSubtree(
+      key: _headKey,
+      child: Column(
         children: [
+          const TopRoom(),
           if (identityNotice != null)
             Padding(
               key: const ValueKey('home-identity-notice'),
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
               child: _BackupBanner(
                 copy: identityNotice,
-                icon: Icons.shield_outlined,
+                icon: AppIcons.shield,
                 onTap: idStatus == OwnIdentityStatus.needsRestore
                     ? () => unawaited(context.push(AppRoutes.identityRestore))
                     : () {},
@@ -392,13 +350,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
           _BackupBannerSlot(
             upgrade: showUpgradeBanner,
             paused: showHistoryPaused,
-            visible: showBackupBanner || showUpgradeBanner || showHistoryPaused,
+            locked: showHistoryLocked,
+            visible: showBackupBanner ||
+                showUpgradeBanner ||
+                showHistoryPaused ||
+                showHistoryLocked,
             onTap: () => context.push(
-              showHistoryPaused
+              // Not backupPinSetup: the router sends that one back to Home
+              // while the key status is fine.
+              showHistoryLocked
+                  ? AppRoutes.historyUnlock
+                  : showHistoryPaused
                   ? AppRoutes.historyPrompt
-                  : showUpgradeBanner
-                  ? AppRoutes.backupPinChange
-                  : AppRoutes.backupPinSetup,
+                  : AppRoutes.backupPinChange,
             ),
             onDismiss: showUpgradeBanner
                 ? _dismissUpgradeBanner
@@ -413,105 +377,111 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             tapToRetry: true,
             onRetry: () => unawaited(_refreshHome()),
           ),
-          // Widget sweep D-1 (user pick 2026-11-22, Raycast look): search
-          // and new chat float over the list's end. In the body (not
-          // bottomNavigationBar) so the bar rides up with the keyboard.
-          Expanded(
-            child: Stack(
-              children: [
-                Positioned.fill(child: list),
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 0,
-                  height: 112,
-                  // The list fades out under the bar; taps pass through.
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          // Fades over the top half, solid behind the bar.
-                          colors: [t.bg.withAlpha(0), t.bg],
-                          stops: const [0, .5],
-                        ),
+        ],
+      ),
+    );
+    final list = Builder(
+      builder: (context) => RefreshIndicator(
+        color: t.accent,
+        edgeOffset: MediaQuery.paddingOf(context).top,
+        onRefresh: _refreshHome,
+        child: conversationsAsync.when(
+          loading: () => _buildLoadingSkeleton(head),
+          error: (error, stackTrace) => _buildErrorState(head),
+          data: (allConversations) {
+            final hasRenderableConversations = allConversations.any(
+              (conversation) =>
+                  conversation.type != 'direct' ||
+                  conversation.otherUser != null,
+            );
+            if (friendsAsync.isLoading && !hasRenderableConversations) {
+              return _buildLoadingSkeleton(head);
+            }
+            return _buildList(
+              head,
+              allConversations,
+              friendsAsync.valueOrNull ?? const [],
+              friendsHasError: friendsAsync.hasError,
+            );
+          },
+        ),
+      ),
+    );
+    final searchBar = HomeSearchBar(
+      controller: _searchController,
+      focusNode: _searchFocusNode,
+      onChanged: _handleSearchChanged,
+      onClear: _restoreSearchScroll,
+    );
+    final page = Scaffold(
+      // Widget sweep D-1 (user pick 2026-11-22, Raycast look): search and new
+      // chat float over the list's end. In the body (not bottomNavigationBar)
+      // so the bar rides up with the keyboard.
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: FloatingPage(
+              title: AppConstants.appName,
+              titleStyle: pageTitleStyle(context).copyWith(
+                fontSize: AppType.title1,
+                height: 34 / AppType.title1,
+              ),
+              actions: [
+                FloatingSurface(
+                  child: Row(
+                    children: [
+                      _RequestsButton(
+                        count: pendingCount,
+                        onPressed: () =>
+                            context.push(AppRoutes.friendRequests),
                       ),
-                    ),
-                  ),
-                ),
-                // 12 dp in, the same edge as the chat cards and chips.
-                Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 0,
-                  child: SafeArea(
-                    top: false,
-                    minimum: const EdgeInsets.only(bottom: 12),
-                    child: Row(
-                      children: [
-                        Expanded(child: searchBar),
-                        // The "+" is drawn above the scrim, below.
-                        const SizedBox(width: 12 + kHomeBarHeight),
-                      ],
-                    ),
-                  ),
-                ),
-                // H-3: scrim over the list and the pill, card above it.
-                if (!_menu.isDismissed) ...[
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      ignoring: !_menuOpen,
-                      child: BlockSemantics(
-                        child: ExcludeSemantics(
-                          child: GestureDetector(
-                            key: const ValueKey('home-menu-scrim'),
-                            behavior: HitTestBehavior.opaque,
-                            onTap: _closeMenu,
-                            child: FadeTransition(
-                              opacity: _menu,
-                              child: const ColoredBox(
-                                color: WarmPopTokens.scrim,
-                              ),
-                            ),
-                          ),
-                        ),
+                      _ProfileButton(
+                        url: user?.avatarUrl,
+                        initials: initialsOf(user?.displayName ?? 'K'),
+                        onPressed: () => context.push(AppRoutes.profile),
                       ),
-                    ),
+                    ],
                   ),
-                  barSlot(
-                    Padding(
-                      padding: const EdgeInsets.only(
-                        bottom: kHomeBarHeight + 12,
-                      ),
-                      child: IgnorePointer(
-                        ignoring: !_menuOpen,
-                        child: _NewChatMenu(
-                          animation: _menu,
-                          onAddFriend: () {
-                            _closeMenu(refocus: false);
-                            showAddFriendSheet(context, ref);
-                          },
-                          onNewGroup: () {
-                            _closeMenu(refocus: false);
-                            context.push(AppRoutes.createGroup);
-                          },
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-                barSlot(
-                  _NewChatButton(
-                    open: _menuOpen,
-                    focusNode: _plusFocus,
-                    onPressed: _menuOpen ? _closeMenu : _openMenu,
-                  ),
-                  // Keyed: the menu layer is inserted before it on open, and
-                  // an unkeyed slot would remount the "+" mid-turn (no turn).
-                  key: const ValueKey('home-new-chat-slot'),
                 ),
               ],
+              child: list,
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: 112,
+            // The list fades out under the bar; taps pass through.
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    // Fades over the top half, solid behind the bar.
+                    colors: [t.bg.withAlpha(0), t.bg],
+                    stops: const [0, .5],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // 12 dp in, the same edge as the chat cards and chips.
+          Positioned(
+            left: 12,
+            right: 12,
+            bottom: 0,
+            child: SafeArea(
+              top: false,
+              minimum: const EdgeInsets.only(bottom: 12),
+              child: Row(
+                children: [
+                  Expanded(child: searchBar),
+                  // The "+" is drawn over the page, above the scrim.
+                  const SizedBox(width: 12 + kHomeBarHeight),
+                ],
+              ),
             ),
           ),
         ],
@@ -522,16 +492,71 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _closeMenu();
       },
-      child: scaffold,
+      child: Stack(
+        children: [
+          Positioned.fill(child: page),
+          // H-3: scrim over the whole page, card and "+" above it.
+          if (!_menu.isDismissed) ...[
+            Positioned.fill(
+              child: IgnorePointer(
+                ignoring: !_menuOpen,
+                child: BlockSemantics(
+                  child: ExcludeSemantics(
+                    child: GestureDetector(
+                      key: const ValueKey('home-menu-scrim'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _closeMenu,
+                      child: FadeTransition(
+                        opacity: _menu,
+                        child: const ColoredBox(color: WarmPopTokens.scrim),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            _BarSlot(
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: kHomeBarHeight + 12),
+                child: IgnorePointer(
+                  ignoring: !_menuOpen,
+                  child: _NewChatMenu(
+                    animation: _menu,
+                    onAddFriend: () {
+                      _closeMenu(refocus: false);
+                      showAddFriendSheet(context, ref);
+                    },
+                    onNewGroup: () {
+                      _closeMenu(refocus: false);
+                      context.push(AppRoutes.createGroup);
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ],
+          // Keyed: the menu layer is inserted before it on open, and an
+          // unkeyed slot would remount the "+" mid-turn (no turn).
+          _BarSlot(
+            key: const ValueKey('home-new-chat-slot'),
+            child: _NewChatButton(
+              open: _menuOpen,
+              focusNode: _plusFocus,
+              onPressed: _menuOpen ? _closeMenu : _openMenu,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
-  Future<void> _openHistoryPrompt() async {
+  /// Opens [route] by itself once; [shown] remembers it.
+  Future<void> _openHistoryPrompt(String route, String shown) async {
     final db = ref.read(appDatabaseProvider);
-    if (await db.settingsDao.getSetting(kHistoryPromptShown) != null) return;
-    await db.settingsDao.setSetting(kHistoryPromptShown, 'true');
+    if (await db.settingsDao.getSetting(shown) != null) return;
+    await db.settingsDao.setSetting(shown, 'true');
     if (!mounted) return;
-    await context.push(AppRoutes.historyPrompt);
+    await context.push(route);
     if (mounted) ref.invalidate(historyBackupHomeProvider);
   }
 
@@ -584,51 +609,55 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     }
   }
 
-  Widget _buildLoadingSkeleton() {
+  Widget _buildLoadingSkeleton(Widget head) {
     // A7: one group, one breath for every placeholder on Home.
     return SkeletonGroup(
       child: ListView(
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 88),
+        padding: const EdgeInsets.only(bottom: 88),
         children: [
+          head,
           const Padding(
-            padding: EdgeInsets.fromLTRB(4, 12, 4, 8),
+            padding: EdgeInsets.fromLTRB(28, 16, 16, 8),
             child: Align(
               alignment: Alignment.centerLeft,
               child: Skeleton(width: 56, height: 12, radius: 6),
             ),
           ),
           for (var index = 0; index < 4; index++)
-            _HomeSkeletonTile(index: index),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: _HomeSkeletonTile(index: index),
+            ),
         ],
       ),
     );
   }
 
-  Widget _buildErrorState() {
-    return ListView(
-      controller: _scrollController,
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: EdgeInsets.only(bottom: _listBottom),
-      children: [
-        SizedBox(
-          height: MediaQuery.sizeOf(context).height * .58,
-          child: EmptyState(
-            mascot: capySpot('X3').build(),
-            title: 'Couldn’t load your chats',
-            subtitle: kConnectionRetryCopy,
-            action: FilledButton(
-              onPressed: () => unawaited(_refreshHome()),
-              child: const Text('Retry'),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
+  Widget _emptyPage(Widget head, EmptyState child, {Key? key}) => EmptyPage(
+    key: key,
+    header: head,
+    controller: _scrollController,
+    bottom: _listBottom,
+    child: child,
+  );
+
+  Widget _buildErrorState(Widget head) => _emptyPage(
+    head,
+    EmptyState(
+      act: CapyAct.worried,
+      title: "Couldn't load your chats",
+      subtitle: kConnectionRetryCopy,
+      action: AppButton(
+        onPressed: () => unawaited(_refreshHome()),
+        child: const Text('Retry'),
+      ),
+    ),
+  );
 
   Widget _buildList(
+    Widget head,
     List<Conversation> allConversations,
     List<Friendship> friendships, {
     required bool friendsHasError,
@@ -665,7 +694,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     final filteredFriends = _filterByName(shownFriends, query);
 
     if (query.isEmpty && conversations.isEmpty && friends.isEmpty) {
-      return _buildEmptyList();
+      return _buildEmptyList(head);
     }
 
     // D-1 Messages: hits whose chat is on the list (and passes the chip).
@@ -682,8 +711,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         filteredFriends.isEmpty &&
         messageHits.isEmpty &&
         !_messageSearchPending) {
-      return _buildNoResultsList(
-        'No chats, friends or messages match ‘${_query.trim()}’.',
+      return _emptyPage(
+        head,
+        EmptyState(
+          act: CapyAct.rest,
+          title: 'Nothing found',
+          subtitle: 'No chats, friends or messages match “${_query.trim()}”.',
+        ),
       );
     }
 
@@ -703,7 +737,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       _order = ids;
     }
 
-    final children = <Widget>[];
+    final children = <Widget>[head];
     final searching = query.isNotEmpty;
     final peopleCount = filteredConversations.length + filteredFriends.length;
     if (searching && peopleCount > 0) {
@@ -732,20 +766,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             slot: e.$1,
             previousSlot: _prevSlot[e.$2.id],
             generation: _reorderGen,
-            child: _ConversationTile(conv: e.$2),
+            child: _tileOf(e.$2),
           ),
         ),
       );
     } else if (!searching && _filter != HomeFilter.all) {
-      children.add(
-        Padding(
-          key: const ValueKey('home-filter-empty'),
-          padding: const EdgeInsets.only(top: 24),
-          child: _NoResultsLine(
-            _filter == HomeFilter.unread
-                ? 'No unread chats.'
-                : 'No group chats yet.',
-          ),
+      final unread = _filter == HomeFilter.unread;
+      return _emptyPage(
+        key: const ValueKey('home-filter-empty'),
+        head,
+        EmptyState(
+          title: unread ? 'No unread chats' : 'No group chats yet',
+          subtitle: unread ? "You're all caught up." : 'Tap + to start one.',
         ),
       );
     }
@@ -794,9 +826,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       );
       if (messageHits.isEmpty) {
         children.add(
-          const _NoResultsLine(
-            'Searching messages…',
-            key: ValueKey('home-messages-searching'),
+          Padding(
+            key: const ValueKey('home-messages-searching'),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Text(
+              'Searching messages…',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: AppType.footnote,
+                height: 18 / AppType.footnote,
+                color: context.t.inkSoft,
+              ),
+            ),
           ),
         );
       }
@@ -833,6 +874,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     );
   }
 
+  /// The same widget as last time while nothing the row shows has changed, so
+  /// a new list redraws only the rows that differ. The day counts: a row says
+  /// "Yesterday".
+  Widget _tileOf(Conversation c) {
+    final now = DateTime.now();
+    final shows = (c, c.isMuted, now.year, now.month, now.day);
+    final last = _tiles[c.id];
+    if (last != null && last.$1 == shows) return last.$2;
+    final tile = _ConversationTile(conv: c);
+    _tiles[c.id] = (shows, tile);
+    return tile;
+  }
+
   List<T> _filterByName<T>(List<T> values, String query) {
     if (query.isEmpty) return List<T>.of(values);
     return values.where((value) {
@@ -843,42 +897,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
     }).toList();
   }
 
-  Widget _buildEmptyList() {
-    return ListView(
-      controller: _scrollController,
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: EdgeInsets.only(bottom: _listBottom),
-      children: [
-        SizedBox(
-          height: MediaQuery.sizeOf(context).height * .58,
-          child: EmptyState(
-            mascot: capySpot('X2').build(),
-            title: 'No chats yet',
-            subtitle: 'Add friends to start chatting.',
-            action: FilledButton.icon(
-              onPressed: () => showAddFriendSheet(context, ref),
-              icon: const Icon(Icons.person_add_outlined),
-              label: const Text(kAddFriendCtaLabel),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
+  Widget _buildEmptyList(Widget head) => _emptyPage(
+    head,
+    EmptyState(
+      title: 'No chats yet',
+      subtitle: 'Add friends to start chatting.',
+      action: AppButton(
+        onPressed: () => showAddFriendSheet(context, ref),
+        child: const Text(kAddFriendCtaLabel),
+      ),
+    ),
+  );
 
-  Widget _buildNoResultsList(String message) {
-    return ListView(
-      controller: _scrollController,
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: EdgeInsets.only(bottom: _listBottom),
-      children: [
-        SizedBox(
-          height: MediaQuery.sizeOf(context).height * .45,
-          child: Center(child: _NoResultsLine(message)),
-        ),
-      ],
-    );
-  }
 
   Future<void> _openChat(String otherUserId) async {
     if (_openingFriendId != null) return;
@@ -929,11 +959,11 @@ class _RequestsButton extends StatelessWidget {
           icon: Stack(
             clipBehavior: Clip.none,
             children: [
-              const Icon(Icons.person_add_alt_1_outlined),
+              const Icon(AppIcons.addPerson),
               Positioned(
                 top: -7,
                 right: -8,
-                // B6: a new request pops the count on springSoft.
+                // B6: a new request pops the count on springPop.
                 child: PopOnChange(
                   value: count,
                   child: AppBadge(count: count),
@@ -972,7 +1002,7 @@ class _ProfileButtonState extends State<_ProfileButton> {
       button: true,
       label: 'Your profile',
       child: SizedBox(
-        width: 56,
+        width: 48,
         height: 48,
         child: Material(
           type: MaterialType.transparency,
@@ -1009,6 +1039,7 @@ class _BackupBannerSlot extends StatelessWidget {
   const _BackupBannerSlot({
     required this.upgrade,
     this.paused = false,
+    this.locked = false,
     required this.visible,
     required this.onTap,
     required this.onDismiss,
@@ -1016,6 +1047,7 @@ class _BackupBannerSlot extends StatelessWidget {
 
   final bool upgrade;
   final bool paused;
+  final bool locked;
   final bool visible;
   final VoidCallback onTap;
   final VoidCallback onDismiss;
@@ -1031,17 +1063,25 @@ class _BackupBannerSlot extends StatelessWidget {
       child: visible
           ? Padding(
               key: ValueKey(
-                paused
+                locked
+                    ? 'home-history-locked-banner'
+                    : paused
                     ? 'home-history-paused-banner'
                     : upgrade
                     ? 'home-upgrade-banner'
                     : 'home-backup-banner',
               ),
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: paused
+              child: locked
+                  ? _BackupBanner(
+                      copy: kUnlockHistoryBanner,
+                      icon: AppIcons.lock,
+                      onTap: onTap,
+                    )
+                  : paused
                   ? _BackupBanner(
                       copy: _BackupBanner.pausedCopy,
-                      icon: Icons.cloud_off_rounded,
+                      icon: AppIcons.offline,
                       onTap: onTap,
                     )
                   : upgrade
@@ -1063,23 +1103,23 @@ class _BackupBanner extends StatelessWidget {
     required this.onTap,
     this.onDismiss,
     this.copy = setupCopy,
-    this.icon = Icons.warning_amber_rounded,
+    this.icon = AppIcons.warning,
     this.dismissLabel = 'Dismiss backup reminder',
   });
 
   final VoidCallback onTap;
 
-  /// Null for the lasting "paused" banner: it has no close button.
+  /// Null for the lasting "paused" and "locked" banners: no close button.
   final VoidCallback? onDismiss;
   final IconData icon;
   final String copy;
   final String dismissLabel;
 
   static const setupCopy =
-      'Back up your encryption key so you can restore your messages after a reinstall. Tap to set up.';
+      'Set up a recovery key, so you can get your messages back after a reinstall or on a new phone. Tap to start.';
   static const pausedCopy = kHistoryBackupPaused;
   static const upgradeCopy =
-      "Your backup uses a short PIN that's easy to crack. Tap to get a recovery key.";
+      "Your backup uses a short PIN that's easy to guess. Tap to get a recovery key.";
 
   @override
   Widget build(BuildContext context) {
@@ -1097,14 +1137,28 @@ class _BackupBanner extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
             child: Row(
               children: [
-                Icon(icon, color: t.accentText),
-                const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    copy,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        FirstLineIcon(
+                          lineHeight: 18,
+                          child: Icon(icon, size: 18, color: t.accentText),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            copy,
+                            style: const TextStyle(
+                              fontSize: AppType.footnote,
+                              height: 18 / AppType.footnote,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -1115,7 +1169,7 @@ class _BackupBanner extends StatelessWidget {
                     child: IconButton(
                       onPressed: onDismiss,
                       tooltip: dismissLabel,
-                      icon: Icon(Icons.close, color: t.inkSoft, size: 20),
+                      icon: Icon(AppIcons.close, color: t.inkSoft, size: 20),
                     ),
                   )
                 else
@@ -1143,17 +1197,18 @@ class _HomeSectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = context.t;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+      // In line with the title, like R9 in Settings.
+      padding: const EdgeInsets.fromLTRB(28, 16, 16, 8),
       child: Row(
         children: [
           Text(
             title,
             style: TextStyle(
-              fontSize: 11,
+              fontSize: AppType.caption2,
               fontWeight: FontWeight.w600,
-              height: 1.27,
+              height: 14 / AppType.caption2,
               letterSpacing: .1,
-              color: t.inkFaint,
+              color: t.inkSoft,
             ),
           ),
           const SizedBox(width: 8),
@@ -1166,36 +1221,14 @@ class _HomeSectionHeader extends StatelessWidget {
             child: Text(
               '$count',
               style: TextStyle(
-                fontSize: 11,
-                height: 14 / 11,
+                fontSize: AppType.caption2,
+                height: 14 / AppType.caption2,
                 fontWeight: FontWeight.w600,
                 color: t.inkSoft,
               ),
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _NoResultsLine extends StatelessWidget {
-  const _NoResultsLine(this.message, {super.key});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: Text(
-        message,
-        textAlign: TextAlign.center,
-        style: TextStyle(
-          fontSize: 13,
-          height: 18 / 13,
-          color: context.t.inkFaint,
-        ),
       ),
     );
   }
@@ -1243,6 +1276,25 @@ class _HomeSkeletonTile extends StatelessWidget {
   }
 }
 
+/// The place of the "+" and of its menu, at the right end of the search bar.
+/// Over the page, so it follows the keyboard itself; Home needn't rebuild.
+class _BarSlot extends StatelessWidget {
+  const _BarSlot({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Positioned(
+    right: 12,
+    bottom: MediaQuery.viewInsetsOf(context).bottom,
+    child: SafeArea(
+      top: false,
+      minimum: const EdgeInsets.only(bottom: 12),
+      child: Material(type: MaterialType.transparency, child: child),
+    ),
+  );
+}
+
 /// The new-chat button beside the search pill: same height, surface and
 /// shadow as the pill (Raycast look, user pick 2026-11-22).
 class _NewChatButton extends StatelessWidget {
@@ -1274,7 +1326,7 @@ class _NewChatButton extends StatelessWidget {
             // over the card's open time turns evenly, both ways.
             duration: motionOf(context, WarmPopTokens.motionBase),
             curve: WarmPopTokens.curveMove,
-            child: const Icon(Icons.add, size: 24),
+            child: const Icon(AppIcons.add, size: 24),
           ),
         ),
       ),
@@ -1294,9 +1346,8 @@ class _NewChatButton extends StatelessWidget {
   }
 }
 
-/// H-3: the "+" menu card. Opens like the long-press menu (C6): scale
-/// 0.95 → 1 from its bottom-right corner with a fade, rows 30 ms apart;
-/// closes in [WarmPopTokens.motionFast] with no stagger.
+/// H-3: the "+" menu card, out of its bottom-right corner like the long-press
+/// menu (C6).
 class _NewChatMenu extends StatelessWidget {
   const _NewChatMenu({
     required this.animation,
@@ -1317,12 +1368,12 @@ class _NewChatMenu extends StatelessWidget {
       children: [
         SheetActionRow(
           autofocus: true,
-          icon: Icons.person_add_outlined,
+          icon: AppIcons.addPerson,
           label: 'Add a friend',
           onTap: onAddFriend,
         ),
         SheetActionRow(
-          icon: Icons.group_add_outlined,
+          icon: AppIcons.newGroup,
           label: 'New group',
           onTap: onNewGroup,
         ),
@@ -1356,17 +1407,21 @@ class _FriendsTile extends StatelessWidget {
         : 'Tap to start chatting';
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: ChatTile(
-        key: ValueKey('chat-tile-friend-${friend.id}'),
-        title: entity.displayName,
-        subtitle: subtitle,
-        subtitleColor: online && !opening
-            ? _accessibleOnlineTextColor(context)
-            : null,
-        avatarUrl: friend.avatarUrl,
-        isOnline: online,
-        semanticSubtitle: subtitle,
-        onTap: opening ? null : onTap,
+      // The gap under a card belongs to it, so no tap between two is lost.
+      child: HitPad(
+        vertical: 8,
+        child: ChatTile(
+          key: ValueKey('chat-tile-friend-${friend.id}'),
+          title: entity.displayName,
+          subtitle: subtitle,
+          subtitleColor: online && !opening
+              ? _accessibleOnlineTextColor(context)
+              : null,
+          avatarUrl: friend.avatarUrl,
+          isOnline: online,
+          semanticSubtitle: subtitle,
+          onTap: opening ? null : onTap,
+        ),
       ),
     );
   }
@@ -1391,14 +1446,19 @@ class _ConversationTile extends ConsumerWidget {
     // cache early; the method swallows its own errors.
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: Listener(
-        onPointerDown: (_) {
-          debugPrint('[Msg] TAPDOWN fired conv=${conv.id}');
-          unawaited(
-            ref.read(messageRepositoryProvider).predecryptConversation(conv.id),
-          );
-        },
-        child: _ConversationTileContent(conv: conv),
+      child: HitPad(
+        vertical: 8,
+        child: Listener(
+          onPointerDown: (_) {
+            debugPrint('[Msg] TAPDOWN fired conv=${conv.id}');
+            unawaited(
+              ref
+                  .read(messageRepositoryProvider)
+                  .predecryptConversation(conv.id),
+            );
+          },
+          child: _ConversationTileContent(conv: conv),
+        ),
       ),
     );
   }
@@ -1418,7 +1478,7 @@ class _ConversationTileContent extends ConsumerWidget {
         : null;
     final unread = conv.unreadCount > 0;
     final previewStyle = TextStyle(
-      fontSize: 13,
+      fontSize: AppType.subheadline,
       fontWeight: unread ? FontWeight.w600 : FontWeight.w400,
       color: unread ? context.t.ink : context.t.inkSoft,
     );
@@ -1450,7 +1510,7 @@ class _ConversationTileContent extends ConsumerWidget {
       isPinned: conv.isPinned,
       isMuted: conv.isMuted,
       isOnline: conv.isGroup ? null : conv.otherUser?.isOnline,
-      heroId: conv.id,
+      chatId: conv.id,
       flashKey: conv.lastMessageAt,
       onTap: () => context.push(AppRoutes.chat, extra: conv),
       onLongPress: () => _showConversationMenu(context, ref),
@@ -1458,23 +1518,23 @@ class _ConversationTileContent extends ConsumerWidget {
       // toasts) as the long-press sheet, which stays.
       swipeRight: unread
           ? ChatTileSwipeAction(
-              icon: Icons.mark_chat_read_outlined,
+              icon: AppIcons.markRead,
               label: 'Read',
               semanticsLabel: 'Mark as read',
               onTrigger: () => unawaited(_markRead(context, ref)),
             )
           : ChatTileSwipeAction(
-              icon: Icons.mark_chat_unread_outlined,
+              icon: AppIcons.markUnread,
               label: 'Unread',
               semanticsLabel: 'Mark as unread',
               onTrigger: () => unawaited(_markUnread(context, ref)),
             ),
       swipeLeft: ChatTileSwipeAction(
-        icon: conv.isPinned ? Icons.push_pin_outlined : Icons.push_pin,
+        icon: conv.isPinned ? AppIcons.pin : AppIcons.pinOn,
         label: conv.isPinned ? 'Unpin' : 'Pin',
         semanticsLabel: conv.isPinned
-            ? 'Unpin conversation'
-            : 'Pin conversation',
+            ? 'Unpin chat'
+            : 'Pin chat',
         onTrigger: () => unawaited(_togglePinned(context, ref)),
       ),
     );
@@ -1484,33 +1544,33 @@ class _ConversationTileContent extends ConsumerWidget {
     const fallback = 'Tap to open chat';
     final actions = <ConversationMenuAction>[
       ConversationMenuAction(
-        label: 'Pin conversation',
-        icon: conv.isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+        label: 'Pin chat',
+        icon: conv.isPinned ? AppIcons.pinOn : AppIcons.pin,
         trailing: conv.isPinned ? 'On' : 'Off',
         semanticsLabel: conv.isPinned
-            ? 'Unpin conversation'
-            : 'Pin conversation',
+            ? 'Unpin chat'
+            : 'Pin chat',
         callback: () => unawaited(_togglePinned(context, ref)),
       ),
       muteMenuAction(context, ref, conv.id, conv.muteUntil),
       if (conv.unreadCount > 0)
         ConversationMenuAction(
           label: 'Mark as read',
-          icon: Icons.check_circle_outline,
-          semanticsLabel: 'Mark conversation as read',
+          icon: AppIcons.checkCircle,
+          semanticsLabel: 'Mark chat as read',
           callback: () => unawaited(_markRead(context, ref)),
         )
       else
         ConversationMenuAction(
           label: 'Mark as unread',
-          icon: Icons.mark_chat_unread_outlined,
-          semanticsLabel: 'Mark conversation as unread',
+          icon: AppIcons.markUnread,
+          semanticsLabel: 'Mark chat as unread',
           callback: () => unawaited(_markUnread(context, ref)),
         ),
       ConversationMenuAction(
-        label: 'Conversation info',
-        icon: Icons.info_outline,
-        semanticsLabel: 'Open conversation info',
+        label: 'Chat info',
+        icon: AppIcons.info,
+        semanticsLabel: 'Open chat info',
         callback: () => _openConversationInfo(context),
       ),
     ];
@@ -1585,7 +1645,7 @@ class _ConversationTileContent extends ConsumerWidget {
     if (conv.isGroup) {
       context.push(AppRoutes.groupSettings, extra: conv);
     } else if (conv.otherUser != null) {
-      context.push(AppRoutes.viewProfile, extra: conv.otherUser);
+      context.push(AppRoutes.viewProfile, extra: conv);
     }
   }
 }
@@ -1654,8 +1714,8 @@ class _MessageHitGroupState extends State<_MessageHitGroup> {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
+                          fontSize: AppType.body,
+                          fontWeight: FontWeight.w600,
                           color: t.ink,
                         ),
                       ),
@@ -1663,7 +1723,7 @@ class _MessageHitGroupState extends State<_MessageHitGroup> {
                     const SizedBox(width: 8),
                     Text(
                       count,
-                      style: TextStyle(fontSize: 11, color: t.inkSoft),
+                      style: TextStyle(fontSize: AppType.footnote, color: t.inkSoft),
                     ),
                   ],
                 ),
@@ -1689,7 +1749,7 @@ class _MessageHitGroupState extends State<_MessageHitGroup> {
                       child: Text(
                         'Show all ${hits.length}',
                         style: TextStyle(
-                          fontSize: 13,
+                          fontSize: AppType.footnote,
                           fontWeight: FontWeight.w600,
                           color: t.accentText,
                         ),
@@ -1728,7 +1788,7 @@ class _MessageHitLine extends ConsumerWidget {
     final me = authState is AuthAuthenticated ? authState.user.id : null;
     final body = ref.watch(messageBodyProvider(hit.localId)).valueOrNull;
     final prefix = hit.senderId == me ? 'You: ' : '';
-    final style = TextStyle(fontSize: 13, color: t.inkSoft);
+    final style = TextStyle(fontSize: AppType.subheadline, color: t.inkSoft);
     final snippet = body == null ? null : messageHitSnippet(body, query);
     final time = chatTileTime(hit.createdAt);
     final text = snippet == null
@@ -1772,7 +1832,7 @@ class _MessageHitLine extends ConsumerWidget {
                         ),
                 ),
                 const SizedBox(width: 8),
-                Text(time, style: TextStyle(fontSize: 11, color: t.inkSoft)),
+                Text(time, style: TextStyle(fontSize: AppType.caption2, color: t.inkSoft)),
               ],
             ),
           ),
@@ -1827,12 +1887,16 @@ class _GroupConversationPreview extends ConsumerWidget {
     final lastMessage = ref
         .watch(conversationLastMessageProvider(conversation.id))
         .valueOrNull;
-    final senderId = kTextLikeTypes.contains(lastMessage?.type)
+    // "Messages hidden" is nobody's message.
+    final hidden = ref.watch(
+      chatLookProvider(conversation.id).select((l) => l?.hidden ?? true),
+    );
+    final senderId = !hidden && kTextLikeTypes.contains(lastMessage?.type)
         ? lastMessage!.senderId
         : '';
     final lookupId = senderId == currentUserId ? '' : senderId;
     final senderName = ref
-        .watch(_groupSenderNameProvider(lookupId))
+        .watch(userNameProvider(lookupId))
         .valueOrNull;
     final prefix = senderId.isEmpty
         ? null
@@ -1840,31 +1904,35 @@ class _GroupConversationPreview extends ConsumerWidget {
         ? 'You'
         : (senderName ?? 'Unknown');
 
-    return Row(
-      children: [
-        if (prefix != null) ...[
-          Flexible(
-            child: Text(
-              '$prefix:',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              // Chat calm D3: grey, not marigold.
-              style: style.copyWith(
-                color: context.t.inkSoft,
-                fontWeight: FontWeight.w600,
+    // The name takes at most half; what it leaves goes to the message.
+    return LayoutBuilder(
+      builder: (context, box) => Row(
+        children: [
+          if (prefix != null) ...[
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: box.maxWidth / 2),
+              child: Text(
+                '$prefix:',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                // Chat calm D3: grey, not marigold.
+                style: style.copyWith(
+                  color: context.t.inkSoft,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
+            const SizedBox(width: 4),
+          ],
+          Expanded(
+            child: ConversationPreviewText(
+              conversation: conversation,
+              fallback: fallback,
+              style: style,
+            ),
           ),
-          const SizedBox(width: 4),
         ],
-        Expanded(
-          child: ConversationPreviewText(
-            conversation: conversation,
-            fallback: fallback,
-            style: style,
-          ),
-        ),
-      ],
+      ),
     );
   }
 }

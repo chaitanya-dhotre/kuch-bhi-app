@@ -64,41 +64,46 @@ class DeviceKeyStore {
 
   final SecureStorageService _storage;
 
-  List<int>? _key;
-
-  /// True when the last [resolve] REGENERATED the key (slot missing or
-  /// malformed). P8 (F2): callers use this to report rows sealed under the
-  /// previous key as undecryptable instead of orphaning them silently.
+  /// True when [resolve] GENERATED the key here (slot missing or malformed):
+  /// rows sealed under a previous key are undecryptable.
   bool wasRegenerated = false;
 
+  /// The key being made right now, per storage: several stores exist per app
+  /// run (messages, signal, history backup) and must end up with one key.
+  static final _making = Expando<Future<List<int>>>();
+
   /// The device-local key, generating and securely storing it on first use.
-  /// Idempotent: after the first call every later call is a cache/storage
-  /// read, so the same key seals every row for the life of the install.
+  /// Read through [SecureStorageService]'s memory on every call and never
+  /// kept here: a copy in one store outlived sign-out and sealed rows that
+  /// no other store, and no later run, could open (2026-12-22).
   Future<List<int>> resolve() async {
-    final cached = _key;
-    if (cached != null) return cached;
+    final stored = _decode(await _storage.read(key: kDeviceKeySlot));
+    if (stored != null) return stored;
+    return _making[_storage] ??=
+        _make().whenComplete(() => _making[_storage] = null);
+  }
 
-    final stored = await _storage.read(key: kDeviceKeySlot);
-    if (stored != null && stored.isNotEmpty) {
-      try {
-        final bytes = base64.decode(stored);
-        if (bytes.length == 32) {
-          _key = bytes;
-          wasRegenerated = false;
-          return bytes;
-        }
-        debugPrint('[P8] Device key slot malformed (len ${bytes.length}) — '
-            'regenerating: rows sealed with the old key are unrecoverable');
-      } catch (e) {
-        debugPrint('[P8] Device key slot undecodable — regenerating: $e');
-      }
+  static List<int>? _decode(String? stored) {
+    if (stored == null || stored.isEmpty) return null;
+    try {
+      final bytes = base64.decode(stored);
+      if (bytes.length == 32) return bytes;
+      debugPrint('[P8] Device key slot malformed (len ${bytes.length}) — '
+          'regenerating: rows sealed with the old key are unrecoverable');
+    } catch (e) {
+      debugPrint('[P8] Device key slot undecodable — regenerating: $e');
     }
+    return null;
+  }
 
+  Future<List<int>> _make() async {
+    // Another store may have finished one since this caller's read.
+    final stored = _decode(await _storage.read(key: kDeviceKeySlot));
+    if (stored != null) return stored;
     // Fresh 256-bit key from the platform CSPRNG. A malformed/replaced slot
     // is treated identically: the new key cannot open old sealed rows, which
     // is the honest outcome — that ciphertext is unrecoverable either way.
     final fresh = List<int>.generate(32, (_) => Random.secure().nextInt(256));
-    _key = fresh;
     wasRegenerated = true; // P8 (F2): callers report the orphaned rows.
     await _storage.write(key: kDeviceKeySlot, value: base64.encode(fresh));
     return fresh;
@@ -135,10 +140,4 @@ class DeviceKeyStore {
       return null;
     }
   }
-
-  /// Forget the in-memory copy (logout / epoch change). The
-  /// SECURE-STORAGE slot itself is wiped by
-  /// [SecureStorageService.clearSession]; this stops the next half of a
-  /// session from silently reusing a key whose slot was wiped.
-  void forget() => _key = null;
 }

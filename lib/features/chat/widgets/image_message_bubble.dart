@@ -3,15 +3,20 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/media_utils.dart';
 import '../../../features/chat/providers/chat_provider.dart';
+import '../../../features/media/providers/media_downloads_provider.dart';
 import '../../../features/media/providers/media_viewer_providers.dart';
 import '../../../features/media/screens/media_viewer_screen.dart';
 import '../chat_viewer_items.dart';
 import 'expiry_badge.dart';
+import 'media_download.dart';
+import 'media_hero.dart';
 import 'media_retry.dart';
 import 'media_upload_disc.dart';
+import 'why_sheet.dart';
 
 class ImageMessageBubble extends ConsumerStatefulWidget {
   const ImageMessageBubble({
@@ -27,12 +32,16 @@ class ImageMessageBubble extends ConsumerStatefulWidget {
     this.localId,
     this.onTileTap,
     this.tileLabel,
+    this.onDownload,
   });
 
-  /// Set = an album tile (12.5 D3): no bubble shell or own expiry badge,
-  /// and a tap opens the album instead of the viewer.
+  /// Set = an album tile (12.5 D3): no bubble shell, and a tap opens
+  /// the album instead of the viewer.
   final VoidCallback? onTileTap;
   final String? tileLabel;
+
+  /// Set = the album around this tile has the one pill, and downloads.
+  final VoidCallback? onDownload;
 
   final String conversationId;
   final String serverId;
@@ -73,126 +82,159 @@ class _ImageMessageBubbleState extends ConsumerState<ImageMessageBubble> {
     );
   }
 
-  Widget _expired() => _BubbleWrapper(
+  Widget _shell(Widget child) => _BubbleWrapper(
     bare: widget.onTileTap != null,
     isMine: widget.isMine,
     runStart: widget.runStart,
-    child: const _MediaBox(
-      child: ExpiredPlaceholder(
-        glyph: Icons.timer_off_outlined,
-        decorate: false,
+    child: child,
+  );
+
+  Widget _expired(DateTime? expiresAt) => _shell(
+    _MediaBox(
+      child: MediaEndedNote.gone(
+        kMediaRowPhotoLabel,
+        explain: widget.onTileTap == null,
+        sentAt: widget.createdAt,
+        expiresAt: expiresAt,
       ),
     ),
   );
 
   @override
   Widget build(BuildContext context) {
-    // Purged on the server for sure: no download, no retry.
-    if (isPastRetention('image', widget.createdAt)) return _expired();
     final thumbRef = MediaRef(
       widget.conversationId,
       widget.serverId,
       thumb: true,
     );
     final thumbAsync = ref.watch(mediaFileProvider(thumbRef));
+    final fullRef = MediaRef(widget.conversationId, widget.serverId);
 
     return thumbAsync.when(
-      loading: () => _BubbleWrapper(
-        bare: widget.onTileTap != null,
-        isMine: widget.isMine,
-        runStart: widget.runStart,
-        child: const _ImageSkeleton(),
-      ),
-      error: (_, __) => _BubbleWrapper(
-        bare: widget.onTileTap != null,
-        isMine: widget.isMine,
-        runStart: widget.runStart,
-        child: _ImageUnavailable(retry: thumbRef),
+      loading: () => _shell(const _ImageSkeleton()),
+      error: (_, __) => _shell(
+        _ImageUnavailable(retry: thumbRef, explain: widget.onTileTap == null),
       ),
       data: (media) {
-        if (media == null) {
-          return _BubbleWrapper(
-            bare: widget.onTileTap != null,
-            isMine: widget.isMine,
-            runStart: widget.runStart,
-            child: _ImageUnavailable(retry: thumbRef),
+        // Purged on the server for sure: nothing was asked for, no retry.
+        final gone = isPastRetention('image', widget.createdAt);
+        final state = media == null && !gone
+            ? const FullMedia(missing: true)
+            : watchFullMedia(ref, fullRef);
+        final full = state.file;
+        // C10: only a photo that isn't on the phone can be expired. Its small
+        // preview alone doesn't count, and an unknown row says nothing yet.
+        final ended = media == null
+            ? gone
+            : state.missing && (gone || isExpired(media.expiresAt));
+        if (full == null && ended) return _expired(media?.expiresAt);
+        final small = media?.file ?? full;
+        if (small == null) {
+          return _shell(
+            _ImageUnavailable(
+              retry: thumbRef,
+              explain: widget.onTileTap == null,
+            ),
           );
         }
+        final w = media?.width ?? 0;
+        final h = media?.height ?? 0;
+        if (w > 0 && h > 0) _aspectRatio = w / h;
 
-        // ── Expiry check ───────────────────────────────────────
-        final expiresAt = media.expiresAt;
-        if (isExpired(expiresAt)) return _expired();
+        // Not the preview: it would be sharp for a moment, then blurred.
+        if (state.asking) return _shell(_ImageSkeleton(aspect: _aspectRatio));
 
-        if (media.width != null &&
-            media.height != null &&
-            media.width! > 0 &&
-            media.height! > 0) {
-          _aspectRatio = media.width! / media.height!;
+        // Only on a positive "not on disk": an unknown row says nothing.
+        // An own photo on its way out is here, whatever its row says.
+        final missing = state.missing && widget.localId == null;
+        if (missing) {
+          switch (state.ended) {
+            case MediaBlobStatus.expired || MediaBlobStatus.deadLink:
+              return _expired(media?.expiresAt);
+            case MediaBlobStatus.cantDecrypt || MediaBlobStatus.failedCheck:
+              return _shell(
+                _MediaBox(
+                  child: MediaEndedNote.locked(
+                    kMediaRowPhotoLabel,
+                    failedCheck: state.ended == MediaBlobStatus.failedCheck,
+                    explain: widget.onTileTap == null,
+                  ),
+                ),
+              );
+            case MediaBlobStatus.other || null:
+          }
         }
 
-        final expiryLabel = compactExpiryLabel(expiresAt);
-        final local = ref.watch(
-          mediaFullLocalProvider(
-            MediaRef(widget.conversationId, widget.serverId),
+        // [width]: what the photo is decoded for. Downloaded, it is the full
+        // photo at that size, never the small thumbnail blown up.
+        Widget hero(double width) => MediaHero(
+          tag: mediaHeroTag(widget.serverId),
+          child: MediaReveal(
+            preview: small,
+            hidden: missing,
+            sharp: full == null ? null : photoAt(context, full, width),
+            broken: const _ImageUnavailable(),
           ),
         );
-        // Only on a positive "not on disk": an unknown row says nothing.
-        // E1 (D-4 A): no disc; the label still says it, the viewer downloads.
-        final notDownloaded = local.hasValue && local.value == null;
-        final full = local.valueOrNull;
-        final thumbImage = Image.file(
-          media.file,
-          fit: BoxFit.cover,
-          errorBuilder: (_, __, ___) => const _ImageUnavailable(),
-        );
 
-        final hero = Hero(
-          tag: mediaHeroTag(widget.serverId),
-          // Downloaded: the full photo at bubble size, so it
-          // is never the small thumbnail blown up.
-          child: full == null
-              ? thumbImage
-              : Image.file(
-                  full,
-                  fit: BoxFit.cover,
-                  // A collage tile can be the full screen width.
-                  cacheWidth:
-                      ((widget.onTileTap != null
-                                  ? MediaQuery.sizeOf(context).width
-                                  : ChatBubbleGeometry.attachmentWidthOf(
-                                      context,
-                                    )) *
-                              MediaQuery.devicePixelRatioOf(context))
-                          .round(),
-                  frameBuilder: (_, child, frame, sync) =>
-                      sync || frame != null ? child : thumbImage,
-                  errorBuilder: (_, __, ___) => thumbImage,
-                ),
-        );
+        final what = widget.tileLabel ?? kMediaRowPhotoLabel;
+        void download() => widget.onDownload != null
+            ? widget.onDownload!()
+            : downloadMedia(context, ref, [fullRef]);
 
         // ── actual bubble ──────────────────────────────────────
         return Semantics(
           button: true,
-          label:
-              widget.tileLabel ??
-              (notDownloaded ? 'Open image, not downloaded' : 'Open image'),
+          label: !missing
+              ? widget.tileLabel ?? 'Open photo'
+              : state.running
+              ? what
+              : notDownloadedLabel(
+                  what,
+                  media?.fileSize,
+                  failed: state.failed,
+                ),
           child: GestureDetector(
-            // Opens at once on the thumbnail; the viewer loads the full file.
-            onTap: widget.onTileTap ?? () => _openFullScreen(media.file),
-            child: _BubbleWrapper(
-              bare: widget.onTileTap != null,
-              isMine: widget.isMine,
-              runStart: widget.runStart,
-              child: Stack(
+            // Opens at once: the photo is on the phone.
+            onTap: !missing
+                ? widget.onTileTap ?? () => _openFullScreen(small)
+                : state.running
+                ? null
+                : download,
+            child: _shell(
+              Stack(
                 // A tile is sized by the album; the photo covers it.
                 fit: widget.onTileTap != null
                     ? StackFit.expand
                     : StackFit.loose,
                 children: [
                   if (widget.onTileTap != null)
-                    hero
+                    // Outside the hero: its box changes all through a flight.
+                    LayoutBuilder(
+                      builder: (_, box) =>
+                          hero(coverWidth(box.biggest, _aspectRatio)),
+                    )
                   else
-                    _MediaBox(aspect: _aspectRatio, child: hero),
+                    _MediaBox(
+                      aspect: _aspectRatio,
+                      child: hero(bubblePhotoWidth(context, _aspectRatio)),
+                    ),
+                  Positioned.fill(
+                    child: MediaPillSlot(
+                      child: missing && state.ended != null &&
+                              widget.onDownload == null
+                          ? MediaDownloadPill(
+                              what: what,
+                              label: downloadSizeLabel(media?.fileSize),
+                              download: state.download,
+                              onStart: download,
+                              onCancel: () => ref
+                                  .read(mediaDownloadsProvider.notifier)
+                                  .cancel([fullRef]),
+                            )
+                          : null,
+                    ),
+                  ),
                   if (widget.localId != null)
                     Positioned.fill(
                       child: Center(
@@ -203,9 +245,6 @@ class _ImageMessageBubbleState extends ConsumerState<ImageMessageBubble> {
                         ),
                       ),
                     ),
-                  // Expiry badge — top right (an album shows one for all)
-                  if (expiryLabel != null && widget.onTileTap == null)
-                    ExpiryBadge(label: expiryLabel),
                 ],
               ),
             ),
@@ -268,21 +307,24 @@ class _MediaBox extends StatelessWidget {
 
 /// F: before the preview, a flat box in the final size with a photo glyph.
 class _ImageSkeleton extends StatelessWidget {
-  const _ImageSkeleton();
+  const _ImageSkeleton({this.aspect = 4 / 3});
+  final double aspect;
 
   @override
   Widget build(BuildContext context) => _MediaBox(
+    aspect: aspect,
     child: Center(
-      child: Icon(Icons.photo_outlined, size: 28, color: context.t.inkFaint),
+      child: Icon(AppIcons.photo, size: 28, color: context.t.inkFaint),
     ),
   );
 }
 
 class _ImageUnavailable extends StatelessWidget {
-  const _ImageUnavailable({this.retry});
+  const _ImageUnavailable({this.retry, this.explain = true});
 
   /// Set when the load came back empty (a retry can help, not a bad file).
   final MediaRef? retry;
+  final bool explain;
 
   @override
   Widget build(BuildContext context) {
@@ -291,11 +333,12 @@ class _ImageUnavailable extends StatelessWidget {
         color: context.t.surface2,
         child: Center(
           child: retry == null
-              ? Icon(Icons.broken_image_outlined, color: context.t.inkFaint)
+              ? Icon(AppIcons.photoGone, color: context.t.inkFaint)
               : MediaRetry(
                   media: retry!,
                   what: kMediaRowPhotoLabel,
-                  icon: Icons.broken_image_outlined,
+                  icon: AppIcons.photoGone,
+                  explain: explain,
                 ),
         ),
       ),

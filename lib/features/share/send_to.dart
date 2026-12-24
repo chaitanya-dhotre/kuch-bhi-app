@@ -8,13 +8,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:video_compress/video_compress.dart';
 
+import '../../core/constants/app_strings.dart';
 import '../../core/utils/op_id.dart';
 import '../../core/decrypt/body_cache.dart';
 import '../../domain/entities/conversation.dart';
 import '../../domain/entities/message.dart';
 import '../../domain/repositories/message_repository.dart';
+import '../../infrastructure/media/media_blob_store.dart' show isPrepareSource;
 import '../../infrastructure/repositories/message_repository_impl.dart';
 import '../../services/media_upload_service.dart';
 import '../chat/providers/message_body_provider.dart';
@@ -119,7 +120,10 @@ Future<({List<_Piece> pieces, int missing})> _resolve(
     final file = id == null
         ? null
         : await repo.getDecryptedMedia(m.conversationId, id);
-    if (file == null || !file.file.existsSync()) {
+    // A source still being shrunk can be many times the limit.
+    if (file == null ||
+        !file.file.existsSync() ||
+        isPrepareSource(file.file.path)) {
       missing++;
       continue;
     }
@@ -228,24 +232,32 @@ Future<void> _sendPieces(
   }
 }
 
-/// W8b: "Sent to 3 chats", or the chats that failed by name.
+/// W8b: "Sent to 3 chats", or the chats that failed by name. [stillSending]:
+/// photos and videos are in the chats, but not sent yet.
 SendToResult _outcome(
   List<Conversation> chats,
   List<Conversation> failed,
-  int missing,
-) {
+  int missing, {
+  int tooLong = 0,
+  bool stillSending = false,
+}) {
   final names = failed.map((c) => c.displayName).join(', ');
   final sent = chats.length - failed.length;
-  final left = missing == 0
+  var left = missing == 0
       ? ''
       : missing == 1
       ? ' 1 item couldn\'t be loaded and was left out.'
       : ' $missing items couldn\'t be loaded and were left out.';
+  if (tooLong > 0) left = ' ${videosLeftOut(tooLong)}$left';
   if (failed.isNotEmpty) {
     return SendToResult(chats, toast: "Couldn't send to $names.$left", error: true);
   }
   final to = sent == 1 ? chats.single.displayName : '$sent chats';
-  return SendToResult(chats, toast: 'Sent to $to.$left', error: missing > 0);
+  return SendToResult(
+    chats,
+    toast: '${stillSending ? 'Sending' : 'Sent'} to $to.$left',
+    error: left.isNotEmpty,
+  );
 }
 
 /// Thrown when nothing picked could be loaded; the picker stays.
@@ -275,82 +287,29 @@ Future<SendToResult> forwardMessages(
   return _outcome(chats, failed, missing);
 }
 
-/// W8b: a share from another app to two or more chats. Photos and videos
-/// are compressed once at [quality], then each chat gets its own copy
-/// through its outbox (no editor: that stays with one chat).
+/// W8b: a share from another app to two or more chats. Photos and videos are
+/// in each chat at once at [quality] and shrunk after that (no editor: that
+/// stays with one chat); documents and text follow. Throws when the photos
+/// and videos can't be sent: nothing went out then.
 Future<SendToResult> sendShareToChats(
   WidgetRef ref,
   ReadyShare share,
   List<Conversation> chats, {
   required String quality,
-  void Function(int index, int total)? onPrepare,
 }) async {
-  // Read only when there is something to compress.
-  late final media = ref.read(mediaUploadServiceProvider);
-  final pieces = <_Piece>[];
-  final temps = <File>[];
-  var missing = 0;
+  final repo = ref.read(messageRepositoryProvider);
   final visual = [
     for (final f in share.files)
-      if (f.kind != SharedKind.document) f,
+      if (f.kind != SharedKind.document)
+        PickedMedia(
+          File(f.path),
+          f.kind == SharedKind.video ? 'video' : 'image',
+        ),
   ];
-  final albumId = visual.length > 1 ? generateOpId() : null;
-  try {
-    for (final (i, f) in visual.indexed) {
-      onPrepare?.call(i, visual.length);
-      try {
-        final src = File(f.path);
-        if (f.kind == SharedKind.video) {
-          final thumb = await media.generateVideoThumbnail(src);
-          temps.add(thumb);
-          final out = await media.compressVideo(src, quality);
-          temps.add(out);
-          final info = await VideoCompress.getMediaInfo(out.path);
-          if (mediaTooBig(out)) {
-            missing++;
-            continue;
-          }
-          pieces.add(
-            _Piece.media(
-              'video',
-              LocalMediaFile(
-                file: out,
-                width: info.width,
-                height: info.height,
-                durationSeconds: (info.duration ?? 0) ~/ 1000,
-              ),
-              LocalMediaFile(file: thumb),
-              null,
-              albumId,
-            ),
-          );
-        } else {
-          final out = await media.compressImage(src, quality);
-          temps.add(out);
-          if (mediaTooBig(out)) {
-            missing++;
-            continue;
-          }
-          final thumb = await media.generateImageThumbnail(out);
-          temps.add(thumb);
-          pieces.add(
-            _Piece.media(
-              'image',
-              LocalMediaFile(file: out),
-              LocalMediaFile(file: thumb),
-              null,
-              albumId,
-            ),
-          );
-        }
-      } catch (e) {
-        debugPrint('[SendTo] prepare failed: ${e.runtimeType}');
-        missing++;
-      }
-    }
-    for (final f in share.files) {
-      if (f.kind != SharedKind.document) continue;
-      pieces.add(
+  final text = share.text?.trim();
+  final pieces = [
+    for (final f in share.files)
+      if (f.kind == SharedKind.document)
         _Piece.media(
           'document',
           LocalMediaFile(file: File(f.path), fileName: p.basename(f.path)),
@@ -358,28 +317,38 @@ Future<SendToResult> sendShareToChats(
           null,
           null,
         ),
-      );
-    }
-    final text = share.text?.trim();
-    if (text != null && text.isNotEmpty) pieces.add(_Piece.text(text));
-    if (pieces.isEmpty) throw const NothingToSend();
+    if (text != null && text.isNotEmpty) _Piece.text(text),
+  ];
+  if (visual.isEmpty && pieces.isEmpty) throw const NothingToSend();
 
-    final repo = ref.read(messageRepositoryProvider);
-    final failed = <Conversation>[];
-    for (final c in chats) {
-      try {
-        await _sendPieces(repo, c.id, pieces);
-      } catch (e) {
-        debugPrint('[SendTo] share to ${c.id} failed: ${e.runtimeType}');
-        failed.add(c);
-      }
-    }
-    return _outcome(chats, failed, missing);
-  } finally {
-    for (final f in temps) {
-      try {
-        f.deleteSync();
-      } catch (_) {}
+  var refused = const <String>{};
+  var tooLong = 0;
+  var missing = 0;
+  if (visual.isNotEmpty) {
+    final sent = await repo.sendPicked(
+      conversationIds: [for (final c in chats) c.id],
+      items: visual,
+      quality: quality,
+    );
+    refused = sent.refused;
+    tooLong = sent.tooBig;
+    missing = sent.unreadable;
+  }
+  final failed = <Conversation>[];
+  for (final c in chats) {
+    try {
+      if (refused.contains(c.id)) throw StateError('refused');
+      await _sendPieces(repo, c.id, pieces);
+    } catch (e) {
+      debugPrint('[SendTo] share to ${c.id} failed: ${e.runtimeType}');
+      failed.add(c);
     }
   }
+  return _outcome(
+    chats,
+    failed,
+    missing,
+    tooLong: tooLong,
+    stillSending: visual.isNotEmpty,
+  );
 }

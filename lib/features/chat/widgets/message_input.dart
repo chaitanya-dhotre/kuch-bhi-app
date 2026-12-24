@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../voice_body.dart';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -11,9 +14,11 @@ import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:record/record.dart';
-import 'package:video_compress/video_compress.dart';
 
 import '../../../core/constants/app_constants.dart';
+import '../../../core/constants/app_strings.dart';
+import '../../../core/router/app_router.dart' show rootNavigatorKey;
+import '../../../core/theme/page_motion.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/app_haptic.dart';
 import '../../../core/utils/format_utils.dart';
@@ -23,6 +28,7 @@ import '../../../core/widgets/busy_spinner.dart';
 import '../../../core/widgets/press_scale.dart';
 import '../../../domain/entities/message.dart';
 import '../../../domain/repositories/message_repository.dart';
+import '../../../infrastructure/media/media_preparer.dart';
 import '../../../infrastructure/repositories/message_repository_impl.dart';
 import '../../../services/media_upload_service.dart';
 import '../../../services/share_in_service.dart';
@@ -36,6 +42,7 @@ import '../../stickers/sticker_widgets.dart';
 import '../../stickers/stickers.dart';
 import 'attach_sheets.dart';
 import 'reply_quote.dart';
+import 'text_over_icons.dart';
 import 'voice_recorder_panel.dart';
 import 'voice_waveform.dart';
 
@@ -75,7 +82,7 @@ class MessageInput extends ConsumerStatefulWidget {
 }
 
 class _MessageInputState extends ConsumerState<MessageInput>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with WidgetsBindingObserver {
   static final Map<String, String> _drafts = {};
   final _ctrl = TextEditingController();
   bool _hasText = false;
@@ -109,32 +116,21 @@ class _MessageInputState extends ConsumerState<MessageInput>
   String? _previewDuration; // e.g. '0:42'
   bool _isSendingVoice = false;
 
-  // ── Image upload ─────────────────────────────────────────────
-  bool _isUploadingImage = false;
-
-  // ── Video upload ─────────────────────────────────────────────
-  bool _isUploadingVideo = false;
-  double _videoCompressProgress = 0.0;
+  // ── Photos and videos (wave 4, D8) ───────────────────────────
+  bool _isHandingOver = false; // until the repository has them
+  bool _showPreparing = false; // only when that takes a moment
 
   // ── Document upload ───────────────────────────────────────────
   bool _isUploadingDoc = false;
   int _uploadGeneration = 0;
 
-  // ── Album upload (12.5 B6) ────────────────────────────────────
-  bool _isPreparingAlbum = false;
-  int _prepareIndex = 0;
-  int _prepareTotal = 0;
-  final List<File> _albumTempFiles = [];
+  // ── Gallery pick ──────────────────────────────────────────────
+  bool _isPicking = false; // from opening the picker to having the files
+  bool _showOpening = false; // the picker is closed, the copying goes on
 
   final _focusNode = FocusNode();
   final _fieldKey = GlobalKey();
   final _attachLink = LayerLink();
-
-  // ── Pulse animation ──────────────────────────────────────────
-  late AnimationController _pulseCtrl;
-  late Animation<double> _pulseAnim;
-  bool _pulseMotionInitialized = false;
-  bool _pulseReducedMotion = false;
 
   @override
   void initState() {
@@ -164,15 +160,6 @@ class _MessageInputState extends ConsumerState<MessageInput>
       if (has) widget.onTyping?.call();
     });
 
-    _pulseCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 800), // motion-allow: recorder pulse
-    );
-    _pulseAnim = Tween<double>(
-      begin: 0.7,
-      end: 1.0,
-    ).animate(CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut)); // motion-allow: recorder pulse
-
     // 12.1 E1: a share handed to this chat runs once, after the first frame
     // or as soon as the picker hands it over.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -200,25 +187,6 @@ class _MessageInputState extends ConsumerState<MessageInput>
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final reducedMotion = MediaQuery.disableAnimationsOf(context);
-    if (_pulseMotionInitialized && reducedMotion == _pulseReducedMotion) {
-      return;
-    }
-
-    _pulseMotionInitialized = true;
-    _pulseReducedMotion = reducedMotion;
-    if (reducedMotion) {
-      _pulseCtrl
-        ..stop()
-        ..value = 1.0;
-    } else {
-      _pulseCtrl.repeat(reverse: true);
-    }
-  }
-
-  @override
   void dispose() {
     if (_ctrl.text.isNotEmpty) {
       _drafts[widget.conversationId] = _ctrl.text;
@@ -231,7 +199,6 @@ class _MessageInputState extends ConsumerState<MessageInput>
     _draftRetry?.cancel();
     _lifecycle.dispose();
     _trackDraftSave(widget.conversationId, _saveDraftThenDisposeRecorder());
-    _pulseCtrl.dispose();
     _recordStateSubscription?.cancel();
     super.dispose();
   }
@@ -390,7 +357,7 @@ class _MessageInputState extends ConsumerState<MessageInput>
             context: context,
             title: 'Microphone is off',
             body:
-                'Turn on the microphone for Kuch Bhi in your phone\'s settings to record voice notes.',
+                'Turn on the microphone for Kuch Bhi in your phone\'s settings to record voice messages.',
             confirmLabel: 'Open settings',
             cancelLabel: 'Not now',
           );
@@ -402,7 +369,7 @@ class _MessageInputState extends ConsumerState<MessageInput>
               context,
               requested == PermissionStatus.granted
                   ? 'Microphone on. Hold to record.'
-                  : 'Kuch Bhi needs the microphone to record voice notes.',
+                  : 'Kuch Bhi needs the microphone to record voice messages.',
               error: requested != PermissionStatus.granted,
             );
           }
@@ -530,12 +497,12 @@ class _MessageInputState extends ConsumerState<MessageInput>
       }
       await _showVoicePreview(filePath, elapsed, isDraft: false);
       if (showMaxToast && mounted)
-        showToast(context, 'Voice notes can be up to 5 minutes.');
+        showToast(context, 'Voice messages can be up to 5 minutes.');
     } catch (_) {
       if (!mounted) return; // dispose keeps it as a draft
       _deleteFileQuietly(_tempPath);
       _resetVoiceState();
-      showToast(context, "Couldn't save the voice note.", error: true);
+      showToast(context, "Couldn't save the voice message.", error: true);
     } finally {
       if (mounted) setState(() => _stopInProgress = false);
     }
@@ -604,7 +571,7 @@ class _MessageInputState extends ConsumerState<MessageInput>
       if (!mounted) return; // dispose keeps it as a draft
       _deleteFileQuietly(_tempPath);
       _resetVoiceState();
-      showToast(context, "Couldn't save the voice note.", error: true);
+      showToast(context, "Couldn't save the voice message.", error: true);
     } finally {
       if (mounted) setState(() => _stopInProgress = false);
     }
@@ -631,7 +598,7 @@ class _MessageInputState extends ConsumerState<MessageInput>
       if (!mounted) return;
       _deleteFileQuietly(_tempPath);
       _resetVoiceState();
-      showToast(context, "Couldn't save the voice note.", error: true);
+      showToast(context, "Couldn't save the voice message.", error: true);
     } finally {
       if (mounted) setState(() => _stopInProgress = false);
     }
@@ -708,7 +675,7 @@ class _MessageInputState extends ConsumerState<MessageInput>
       }
     } catch (_) {
       if (mounted) {
-        showToast(context, "Couldn't send voice note. Try again.", error: true);
+        showToast(context, "Couldn't send voice message. Try again.", error: true);
         if (!file.existsSync()) {
           if (_isDraft)
             await deleteVoiceDraft(widget.conversationId, _voiceDraftDir);
@@ -975,11 +942,11 @@ class _MessageInputState extends ConsumerState<MessageInput>
       _voiceState != _VoiceState.idle ||
       _starting ||
       _isSendingVoice ||
-      _isPreparingAlbum ||
-      _isUploadingImage ||
-      _isUploadingVideo ||
-      _isUploadingDoc ||
+      _mediaBusy ||
       ModalRoute.of(context)?.isCurrent == false; // an editor or sheet on top
+
+  /// One pick at a time, until it is in the chat. Text and voice still go out.
+  bool get _mediaBusy => _isPicking || _isHandingOver || _isUploadingDoc;
 
   /// Runs the held share when this composer may send and is idle: a new send
   /// would otherwise cancel the one in flight (upload generation).
@@ -1080,7 +1047,7 @@ class _MessageInputState extends ConsumerState<MessageInput>
         tooltip: 'Close menu',
         backgroundColor: context.t.surface2,
         foregroundColor: context.t.inkSoft,
-        icon: const Icon(Icons.close, size: 21),
+        icon: const Icon(AppIcons.close, size: 21),
         onTap: onClose,
       ),
     );
@@ -1095,18 +1062,33 @@ class _MessageInputState extends ConsumerState<MessageInput>
 
       case 'gallery':
         // 12.5 B1/B3: photos and videos in one picker, at most 20.
-        final picked = await picker.pickMultipleMedia(
-          limit: AppConstants.maxAlbumItems,
-        );
-        if (picked.isEmpty) return;
-        final files = picked.length > AppConstants.maxAlbumItems
-            ? picked.take(AppConstants.maxAlbumItems).toList()
-            : picked;
-        if (picked.length > AppConstants.maxAlbumItems && mounted) {
+        final picked = await _pickFromGallery();
+        if (picked.isEmpty || !mounted) return;
+        if (picked.length > AppConstants.maxAlbumItems) {
           showToast(
             context,
             'Only the first ${AppConstants.maxAlbumItems} were added.',
           );
+        }
+        // Before the editor: nobody edits a photo that can't be sent, and the
+        // message is not behind the quality sheet. A video gets smaller, so
+        // only its length counts, after trimming.
+        final files = <XFile>[];
+        final tooBig = <File>[];
+        for (final f in picked.take(AppConstants.maxAlbumItems)) {
+          final file = File(f.path);
+          _mediaTypeOf(f) != 'video' && mediaTooBig(file)
+              ? tooBig.add(file)
+              : files.add(f);
+        }
+        if (tooBig.isNotEmpty) {
+          _discardFiles(tooBig); // the picker's copies, not the gallery's
+          showToast(
+            context,
+            files.isEmpty ? kUploadTooBig : tooBigLeftOut(tooBig.length),
+            error: true,
+          );
+          if (files.isEmpty) return;
         }
         if (files.length == 1) {
           final only = files.single;
@@ -1143,46 +1125,198 @@ class _MessageInputState extends ConsumerState<MessageInput>
     }
   }
 
-  /// B2: one picked item keeps today's single flow exactly.
+  /// Android copies every picked file into the app before handing it over, with
+  /// the picker already closed (25 s for 500 MB on the M52): a row says so.
+  /// Its ✕, or leaving the chat, drops the pick.
+  Future<List<XFile>> _pickFromGallery() async {
+    final generation = ++_uploadGeneration;
+    setState(() => _isPicking = true);
+    Timer? show;
+    final pickerClosed = AppLifecycleListener(
+      onResume: () => show ??= Timer(WarmPopTokens.motionSlow, () {
+        // A quick copy shows nothing.
+        if (_isUploadActive(generation)) setState(() => _showOpening = true);
+      }),
+    );
+    var picked = const <XFile>[];
+    try {
+      picked = await ImagePicker().pickMultipleMedia(
+        limit: AppConstants.maxAlbumItems,
+      );
+    } on PlatformException catch (e) {
+      // The copy failed, which a full phone does.
+      debugPrint('[Media] pick failed: ${e.code}');
+      final free = await freeStorageBytes();
+      _say(
+        free != null && free < 2 * kSpareBytes
+            ? noSpaceText(4 * kSpareBytes)
+            : "Couldn't open what you picked. Try again.",
+      );
+    } finally {
+      pickerClosed.dispose();
+      show?.cancel();
+      // Also after a ✕: the plugin refuses a new pick until the copy ends.
+      if (mounted) setState(() => _isPicking = _showOpening = false);
+    }
+    if (_isUploadActive(generation)) return picked;
+    _discardFiles([for (final f in picked) File(f.path)]);
+    return const [];
+  }
+
+  /// B2: one picked item: the editor, one quality choice, sent.
   Future<void> _sendSinglePicked(File original, String type) async {
-    if (!_withinMediaLimit(original)) return;
+    if (type != 'video' && !_withinMediaLimit(original)) return;
     final edited = mounted
         ? await Navigator.of(context).push<MediaEditResult>(
-            MaterialPageRoute(
+            KbPageRoute(
               builder: (_) => MediaEditScreen(file: original, type: type),
             ),
           )
         : null;
-    if (edited == null) return;
+    if (edited == null) return _discardFiles([original]);
+    await _sendEdited([_pickedOf(edited, original, type)]);
+  }
 
-    if (type == 'video') {
-      final quality = mounted
-          ? await showMediaQualitySheet(context, isVideo: true)
-          : null;
-      if (quality == null) return;
-      _focusNode.requestFocus();
-      await _sendVideo(
-        edited.file ?? original,
-        quality,
-        startTime: edited.trimStart,
-        endTime: edited.trimEnd,
-        sourceDuration: edited.sourceDuration,
-      );
+  /// B2–B6: two or more items go through the album editor, one quality
+  /// choice, then one album send.
+  Future<void> _sendAlbumPicked(List<XFile> picked) async {
+    final edited = mounted
+        ? await Navigator.of(context).push<List<MediaEditResult>>(
+            KbPageRoute(
+              builder: (_) => MediaEditScreen.album(
+                items: [
+                  for (final f in picked)
+                    MediaEditItem(file: File(f.path), type: _mediaTypeOf(f)),
+                ],
+              ),
+            ),
+          )
+        : null;
+    // A removed item is absent from the results; each result names its source.
+    final kept = {for (final e in edited ?? const []) e.sourcePath};
+    _discardFiles([
+      for (final f in picked)
+        if (!kept.contains(f.path)) File(f.path),
+    ]);
+    if (edited == null || edited.isEmpty) return;
+    await _sendEdited([
+      for (final e in edited)
+        if (e.sourcePath ?? e.file?.path case final path?)
+          _pickedOf(e, File(path), e.type ?? 'image'),
+    ]);
+  }
+
+  PickedMedia _pickedOf(MediaEditResult edit, File original, String type) {
+    final file = edit.file ?? original;
+    // An edited photo is a new file; the picked one has done its job.
+    if (file.path != original.path) _deleteFileQuietly(original.path);
+    return PickedMedia(
+      file,
+      type,
+      trimStart: edit.trimStart,
+      trimEnd: edit.trimEnd,
+      sourceDuration: edit.sourceDuration,
+      formatHint: edit.formatHint,
+    );
+  }
+
+  Future<void> _sendEdited(List<PickedMedia> items) async {
+    final fit = <PickedMedia>[];
+    var tooBig = 0;
+    var tooLong = 0;
+    for (final m in items) {
+      final video = m.type == 'video';
+      if (video ? videoWontFit(m, videoSeconds(m)) : mediaTooBig(m.file)) {
+        video ? tooLong++ : tooBig++;
+        _deleteFileQuietly(m.file.path);
+      } else {
+        fit.add(m);
+      }
+    }
+    if (fit.isEmpty) {
+      _say(tooLong > 0 ? videoTooLong(longestVideo) : kUploadTooBig);
       return;
     }
-
-    final file = edited.file ?? original;
-    final isGif =
-        await MediaUploadService.isAnimatedImage(file) ||
-        file.path.toLowerCase().endsWith('.gif');
-    final quality = isGif
-        ? 'normal'
-        : mounted
-        ? await showMediaQualitySheet(context, isVideo: false)
+    final leftOut = tooLong > 0
+        ? videosLeftOut(tooLong)
+        : tooBig > 0
+        ? tooBigLeftOut(tooBig)
         : null;
-    if (quality == null) return;
+
+    var allGif = true;
+    for (final m in fit) {
+      allGif =
+          allGif &&
+          m.type == 'image' &&
+          await MediaUploadService.isAnimatedImage(m.file);
+    }
+    String? quality;
+    if (allGif) {
+      quality = 'normal';
+      if (leftOut != null) _say(leftOut);
+    } else if (mounted) {
+      final hasPhoto = fit.any((m) => m.type == 'image');
+      final hasVideo = fit.any((m) => m.type == 'video');
+      quality = await showMediaQualitySheet(
+        context,
+        isVideo: !hasPhoto,
+        mixed: hasPhoto && hasVideo,
+        longest: fit.map(videoSeconds).reduce(math.max),
+        several: fit.length > 1,
+        note: leftOut,
+      );
+    }
+    if (quality == null || !mounted) {
+      _discardFiles([for (final m in fit) m.file]);
+      return;
+    }
     _focusNode.requestFocus();
-    await _sendImage(file, quality, formatHint: edited.formatHint);
+    await _handOver(fit, quality);
+  }
+
+  /// The repository takes it from here, also when this chat is left. The row
+  /// shows only while many previews are made; then each item is in the chat,
+  /// with its own ✕.
+  Future<void> _handOver(List<PickedMedia> items, String quality) async {
+    setState(() => _isHandingOver = true);
+    final slow = Timer(WarmPopTokens.motionSlow, () {
+      if (mounted) setState(() => _showPreparing = true);
+    });
+    try {
+      final sent = await ref
+          .read(messageRepositoryProvider)
+          .sendPicked(
+            conversationIds: [widget.conversationId],
+            items: items,
+            quality: quality,
+          );
+      if (sent.tooBig > 0) {
+        _say(videosLeftOut(sent.tooBig));
+      } else if (sent.unreadable > 0) {
+        _say(unreadableLeftOut(sent.unreadable));
+      }
+    } catch (e) {
+      debugPrint('[Media] not sent: ${e.runtimeType}');
+      _say(
+        pickedNotSent(
+          e,
+          items.length > 1
+              ? null
+              : items.single.type == 'video'
+              ? 'video'
+              : 'photo',
+        ),
+      );
+    } finally {
+      slow.cancel();
+      if (mounted) setState(() => _isHandingOver = _showPreparing = false);
+    }
+  }
+
+  /// An error toast, also after this chat was left.
+  void _say(String text) {
+    final ctx = mounted ? context : rootNavigatorKey.currentContext;
+    if (ctx != null && ctx.mounted) showToast(ctx, text, error: true);
   }
 
   String _mediaTypeOf(XFile file) {
@@ -1203,298 +1337,9 @@ class _MessageInputState extends ConsumerState<MessageInput>
     return videoExts.contains(ext) ? 'video' : 'image';
   }
 
-  /// B2–B6: two or more items go through the album editor, one quality
-  /// choice, item-by-item compression, then one album send.
-  Future<void> _sendAlbumPicked(List<XFile> picked) async {
-    final originals = [for (final f in picked) File(f.path)];
-    final types = [for (final f in picked) _mediaTypeOf(f)];
-    final edited = mounted
-        ? await Navigator.of(context).push<List<MediaEditResult>>(
-            MaterialPageRoute(
-              builder: (_) => MediaEditScreen.album(
-                items: [
-                  for (var i = 0; i < originals.length; i++)
-                    MediaEditItem(file: originals[i], type: types[i]),
-                ],
-              ),
-            ),
-          )
-        : null;
-    if (edited == null || edited.isEmpty || !mounted) return;
-
-    // A removed item is absent from the results; each result names its source.
-    final kept = <({File file, String type, MediaEditResult edit})>[];
-    final tooBig = <File>[];
-    for (final result in edited) {
-      final path = result.sourcePath;
-      final file = result.file ?? (path != null ? File(path) : null);
-      if (file == null) continue;
-      final type = result.type ?? 'image';
-      if (mediaTooBig(file)) {
-        tooBig.add(file);
-      } else {
-        kept.add((file: file, type: type, edit: result));
-      }
-    }
-
-    if (kept.isEmpty) {
-      showToast(context, kUploadTooBig, error: true);
-      return;
-    }
-    if (tooBig.isNotEmpty) {
-      showToast(
-        context,
-        tooBig.length == 1
-            ? '1 item is over 100 MB and was left out.'
-            : '${tooBig.length} items are over 100 MB and were left out.',
-        error: true,
-      );
-    }
-
-    final isGif = <bool>[];
-    for (final item in kept) {
-      isGif.add(
-        item.type == 'image' &&
-            (await MediaUploadService.isAnimatedImage(item.file) ||
-                item.file.path.toLowerCase().endsWith('.gif')),
-      );
-    }
-    final allGif = isGif.every((gif) => gif);
-
-    String? quality;
-    if (allGif) {
-      quality = 'normal';
-    } else {
-      final hasPhoto = kept.any((item) => item.type == 'image');
-      final hasVideo = kept.any((item) => item.type == 'video');
-      if (!mounted) return;
-      quality = await showMediaQualitySheet(
-        context,
-        isVideo: !hasPhoto,
-        mixed: hasPhoto && hasVideo,
-      );
-      if (quality == null) return;
-    }
-
-    if (!mounted) return;
-    _focusNode.requestFocus();
-    await _prepareAndSendAlbum(kept, quality);
-  }
-
-  Future<void> _prepareAndSendAlbum(
-    List<({File file, String type, MediaEditResult edit})> items,
-    String quality,
-  ) async {
-    final generation = ++_uploadGeneration;
-    _albumTempFiles.clear();
-    setState(() {
-      _isPreparingAlbum = true;
-      _prepareIndex = 0;
-      _prepareTotal = items.length;
-    });
-
-    final out = <AlbumSendItem>[];
-    try {
-      for (var i = 0; i < items.length; i++) {
-        if (!_isUploadActive(generation)) return;
-        setState(() => _prepareIndex = i);
-        final item = items[i];
-        final edit = item.edit;
-        final itemTemps = <File>[];
-
-        if (item.type == 'video') {
-          final thumbnail = await ref
-              .read(mediaUploadServiceProvider)
-              .generateVideoThumbnail(
-                item.file,
-                position: edit.trimStart ?? -1,
-              );
-          itemTemps.add(thumbnail);
-          _albumTempFiles.add(thumbnail);
-          if (!_isUploadActive(generation)) {
-            _discardAlbumTemps();
-            return;
-          }
-
-          final compressed = await ref
-              .read(mediaUploadServiceProvider)
-              .compressVideo(
-                item.file,
-                quality,
-                startTime: edit.trimStart,
-                endTime: edit.trimEnd,
-                sourceDuration: edit.sourceDuration,
-              );
-          itemTemps.add(compressed);
-          _albumTempFiles.add(compressed);
-          if (!_isUploadActive(generation)) {
-            _discardAlbumTemps();
-            return;
-          }
-          if (mediaTooBig(compressed)) {
-            _discardFiles(itemTemps);
-            continue;
-          }
-
-          final info = await VideoCompress.getMediaInfo(compressed.path);
-          if (!_isUploadActive(generation)) {
-            _discardAlbumTemps();
-            return;
-          }
-          out.add((
-            mediaType: 'video',
-            mediaFile: compressed,
-            thumbnailFile: thumbnail,
-            durationSeconds: (info.duration ?? 0) ~/ 1000,
-            durationText: null,
-            videoWidth: info.width,
-            videoHeight: info.height,
-          ));
-        } else {
-          final compressed = await ref
-              .read(mediaUploadServiceProvider)
-              .compressImage(
-                item.file,
-                quality,
-                formatHint: edit.formatHint,
-              );
-          itemTemps.add(compressed);
-          _albumTempFiles.add(compressed);
-          if (!_isUploadActive(generation)) {
-            _discardAlbumTemps();
-            return;
-          }
-          if (mediaTooBig(compressed)) {
-            _discardFiles(itemTemps);
-            continue;
-          }
-
-          final thumbnail = await ref
-              .read(mediaUploadServiceProvider)
-              .generateImageThumbnail(compressed);
-          itemTemps.add(thumbnail);
-          _albumTempFiles.add(thumbnail);
-          if (!_isUploadActive(generation)) {
-            _discardAlbumTemps();
-            return;
-          }
-          out.add((
-            mediaType: 'image',
-            mediaFile: compressed,
-            thumbnailFile: thumbnail,
-            durationSeconds: null,
-            durationText: null,
-            videoWidth: null,
-            videoHeight: null,
-          ));
-        }
-      }
-
-      if (!_isUploadActive(generation)) return;
-      final left = items.length - out.length;
-      if (out.isEmpty) {
-        if (mounted) showToast(context, kUploadTooBig, error: true);
-        return;
-      }
-      if (left > 0 && mounted) {
-        showToast(
-          context,
-          left == 1
-              ? '1 item is over 100 MB and was left out.'
-              : '$left items are over 100 MB and were left out.',
-          error: true,
-        );
-      }
-      // Past this point a cancel cannot stop the send: hide the row and stop
-      // tracking the files, which the repository now owns.
-      _albumTempFiles.clear();
-      setState(() => _isPreparingAlbum = false);
-      try {
-        await ref
-            .read(messageRepositoryProvider)
-            .sendMediaAlbum(
-              conversationId: widget.conversationId,
-              items: out,
-              quality: quality,
-            );
-      } catch (_) {
-        // Items not taken by the repository are still temp files.
-        _discardFiles([
-          for (final it in out) ...[it.mediaFile, ?it.thumbnailFile],
-        ]);
-        rethrow;
-      }
-    } catch (e) {
-      debugPrint('Album send failed: $e');
-      _discardAlbumTemps();
-      if (mounted && _isUploadActive(generation)) {
-        showToast(context, "Couldn't send. Try again.", error: true);
-      }
-    } finally {
-      if (mounted && _isUploadActive(generation) && _isPreparingAlbum) {
-        setState(() => _isPreparingAlbum = false);
-      }
-    }
-  }
-
-  void _discardAlbumTemps() {
-    _discardFiles(_albumTempFiles);
-    _albumTempFiles.clear();
-  }
-
   void _discardFiles(List<File> files) {
     for (final file in files) {
       _deleteFileQuietly(file.path);
-    }
-  }
-
-  Future<void> _sendImage(
-    File original,
-    String quality, {
-    String? formatHint,
-  }) async {
-    if (!_withinMediaLimit(original)) return;
-    final generation = ++_uploadGeneration;
-    setState(() => _isUploadingImage = true);
-
-    try {
-      final compressed = await ref
-          .read(mediaUploadServiceProvider)
-          .compressImage(original, quality, formatHint: formatHint);
-      if (!_withinMediaLimit(compressed)) {
-        _deleteFileQuietly(compressed.path);
-        return;
-      }
-      if (!_isUploadActive(generation)) {
-        _deleteFileQuietly(compressed.path);
-        return;
-      }
-
-      final thumbnail = await ref
-          .read(mediaUploadServiceProvider)
-          .generateImageThumbnail(compressed);
-      if (!_isUploadActive(generation)) {
-        _deleteFileQuietly(compressed.path);
-        _deleteFileQuietly(thumbnail.path);
-        return;
-      }
-
-      await ref
-          .read(sendMediaMessageProvider.notifier)
-          .send(
-            conversationId: widget.conversationId,
-            mediaType: 'image',
-            mediaFile: compressed,
-            thumbnailFile: thumbnail,
-            quality: quality,
-          );
-    } catch (_) {
-      if (!mounted || generation != _uploadGeneration) return;
-      showToast(context, "Couldn't send photo. Try again.", error: true);
-    } finally {
-      if (_isUploadActive(generation)) {
-        setState(() => _isUploadingImage = false);
-      }
     }
   }
 
@@ -1521,91 +1366,6 @@ class _MessageInputState extends ConsumerState<MessageInput>
     }
   }
 
-  Future<void> _sendVideo(
-    File original,
-    String quality, {
-    int? startTime,
-    int? endTime,
-    int? sourceDuration,
-  }) async {
-    if (!_withinMediaLimit(original)) return;
-    final generation = ++_uploadGeneration;
-    setState(() {
-      _isUploadingVideo = true;
-      _videoCompressProgress = 0.0;
-    });
-
-    // Subscribe to compression progress
-    final sub = VideoCompress.compressProgress$.subscribe((progress) {
-      if (_isUploadActive(generation)) {
-        setState(() => _videoCompressProgress = progress / 100);
-      }
-    });
-
-    try {
-      // Generate thumbnail from ORIGINAL before compression deletes it
-      final thumbnail = await ref
-          .read(mediaUploadServiceProvider)
-          .generateVideoThumbnail(original, position: startTime ?? -1);
-      if (!_isUploadActive(generation)) {
-        _deleteFileQuietly(thumbnail.path);
-        return;
-      }
-
-      final compressed = await ref
-          .read(mediaUploadServiceProvider)
-          .compressVideo(
-            original,
-            quality,
-            startTime: startTime,
-            endTime: endTime,
-            sourceDuration: sourceDuration,
-          );
-      if (!_withinMediaLimit(compressed)) {
-        _deleteFileQuietly(compressed.path);
-        _deleteFileQuietly(thumbnail.path);
-        return;
-      }
-      if (!_isUploadActive(generation)) {
-        _deleteFileQuietly(compressed.path);
-        _deleteFileQuietly(thumbnail.path);
-        return;
-      }
-
-      // Get video duration and dimensions from compressed file
-      final info = await VideoCompress.getMediaInfo(compressed.path);
-      if (!_isUploadActive(generation)) {
-        _deleteFileQuietly(compressed.path);
-        _deleteFileQuietly(thumbnail.path);
-        return;
-      }
-      final durationSec = (info.duration ?? 0) ~/ 1000;
-      final videoWidth = info.width;
-      final videoHeight = info.height;
-
-      await ref
-          .read(sendMediaMessageProvider.notifier)
-          .send(
-            conversationId: widget.conversationId,
-            mediaType: 'video',
-            mediaFile: compressed,
-            thumbnailFile: thumbnail,
-            quality: quality,
-            durationSeconds: durationSec,
-            videoWidth: videoWidth,
-            videoHeight: videoHeight,
-          );
-    } catch (_) {
-      if (!mounted || generation != _uploadGeneration) return;
-      showToast(context, "Couldn't send video. Try again.", error: true);
-    } finally {
-      sub.unsubscribe();
-      if (_isUploadActive(generation)) {
-        setState(() => _isUploadingVideo = false);
-      }
-    }
-  }
-
   bool _isUploadActive(int generation) =>
       mounted && generation == _uploadGeneration;
 
@@ -1615,26 +1375,18 @@ class _MessageInputState extends ConsumerState<MessageInput>
     return false;
   }
 
-  void _cancelUpload(String type) {
+  void _cancelUpload() {
     _uploadGeneration++;
-    // An album can be mid-way through a video item too.
-    if (type == 'video' || type == 'album') VideoCompress.cancelCompression();
-    _discardAlbumTemps();
     if (!mounted) return;
-    setState(() {
-      _isUploadingImage = false;
-      _isUploadingVideo = false;
-      _isUploadingDoc = false;
-      _isPreparingAlbum = false;
-      _videoCompressProgress = 0;
-    });
+    setState(() => _isUploadingDoc = _showOpening = false);
     showToast(context, 'Upload cancelled');
   }
 
   BoxDecoration _floatingPanelDecoration(BuildContext context) => BoxDecoration(
     color: context.t.surface,
     border: Border.all(color: context.t.line),
-    borderRadius: BorderRadius.circular(WarmPopTokens.radiusLg),
+    // Concentric with the round buttons 8 dp inside it: 24 + 8.
+    borderRadius: BorderRadius.circular(WarmPopTokens.radiusXl + 8),
     boxShadow: WarmPopTokens.cardShadow(context.t.shadow),
   );
 
@@ -1682,13 +1434,16 @@ class _MessageInputState extends ConsumerState<MessageInput>
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(Icons.lock_outline, size: 16, color: context.t.inkFaint),
+              Icon(AppIcons.lock, size: 16, color: context.t.inkSoft),
               const SizedBox(width: 7),
               Flexible(
                 child: Text(
                   restriction,
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: context.t.inkFaint, fontSize: 13),
+                  style: TextStyle(
+                    color: context.t.inkSoft,
+                    fontSize: AppType.footnote,
+                  ),
                 ),
               ),
             ],
@@ -1718,6 +1473,18 @@ class _MessageInputState extends ConsumerState<MessageInput>
               ),
             ),
 
+          // Above the message field, never in its place: a message can still
+          // be written and sent while media is on its way.
+          if (_showOpening)
+            _BusyRow(
+              label: 'Opening…',
+              onCancel: _cancelUpload,
+            )
+          else if (_showPreparing)
+            const _BusyRow(label: 'Preparing…')
+          else if (_isUploadingDoc)
+            _BusyRow(label: 'Sending document…', onCancel: _cancelUpload),
+
           if (_voiceState == _VoiceState.holding)
             VoiceHoldStrip(
               elapsed: _elapsed,
@@ -1725,7 +1492,6 @@ class _MessageInputState extends ConsumerState<MessageInput>
               dragX: _dragOffsetX,
               dragY: _dragOffsetY,
               cancelled: _cancelled,
-              pulse: _pulseAnim,
             )
           else if (_voiceState == _VoiceState.locked ||
               _voiceState == _VoiceState.paused ||
@@ -1760,21 +1526,6 @@ class _MessageInputState extends ConsumerState<MessageInput>
               },
               onStopAndListen: () => unawaited(_stopAndListen()),
             )
-          else if (_isPreparingAlbum)
-            _AlbumPreparingRow(
-              index: _prepareIndex,
-              total: _prepareTotal,
-              onCancel: () => _cancelUpload('album'),
-            )
-          else if (_isUploadingImage)
-            _ImageUploadRow(onCancel: () => _cancelUpload('image'))
-          else if (_isUploadingVideo)
-            _VideoUploadRow(
-              progress: _videoCompressProgress,
-              onCancel: () => _cancelUpload('video'),
-            )
-          else if (_isUploadingDoc)
-            _DocUploadRow(onCancel: () => _cancelUpload('document'))
           else
             _NormalInputRow(
               fieldKey: _fieldKey,
@@ -1783,10 +1534,12 @@ class _MessageInputState extends ConsumerState<MessageInput>
               focusNode: _focusNode,
               hasText: _hasText,
               isLoading: widget.isLoading,
-              onAttach: _onAttachPressed,
+              onAttach: _mediaBusy ? null : _onAttachPressed,
               stickersOpen: _stickersOpen,
               onStickers: _onStickersPressed,
-              onCamera: () => unawaited(_onCameraPressed()),
+              onCamera: _mediaBusy
+                  ? null
+                  : () => unawaited(_onCameraPressed()),
               onSend: _send,
               accessibleNavigation: MediaQuery.accessibleNavigationOf(context),
               onMicPointerDown: _onMicPointerDown,
@@ -1918,7 +1671,7 @@ class _FieldAction extends StatelessWidget {
 
   final String tooltip;
   final IconData icon;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -1926,6 +1679,7 @@ class _FieldAction extends StatelessWidget {
       tooltip: tooltip,
       onPressed: onTap,
       color: context.t.inkSoft,
+      disabledColor: context.t.inkFaint.withValues(alpha: 0.5),
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints.tightFor(width: 48, height: 48),
       style: IconButton.styleFrom(
@@ -1963,10 +1717,10 @@ class _NormalInputRow extends StatelessWidget {
   final FocusNode focusNode;
   final bool hasText;
   final bool isLoading;
-  final VoidCallback onAttach;
+  final VoidCallback? onAttach; // null while an attachment is on its way
   final bool stickersOpen;
   final VoidCallback onStickers;
-  final VoidCallback onCamera;
+  final VoidCallback? onCamera;
   final VoidCallback onSend;
   final bool accessibleNavigation;
   final PointerDownEventListener onMicPointerDown;
@@ -1988,8 +1742,10 @@ class _NormalInputRow extends StatelessWidget {
             child: _ComposerAction(
               tooltip: 'Attach file',
               backgroundColor: context.t.surface2,
-              foregroundColor: context.t.inkSoft,
-              icon: const Icon(Icons.attach_file, size: 21),
+              foregroundColor: onAttach == null
+                  ? context.t.inkFaint.withValues(alpha: 0.5)
+                  : context.t.inkSoft,
+              icon: const Icon(AppIcons.attach, size: 21),
               onTap: onAttach,
             ),
           ),
@@ -2010,51 +1766,49 @@ class _NormalInputRow extends StatelessWidget {
               ),
               // W4 (D-3 B): stickers and camera sit inside the field, bottom
               // aligned, and never hide while typing (stable-controls rule).
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  const SizedBox(width: 16),
-                  Expanded(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 48),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: TextField(
-                          controller: ctrl,
-                          focusNode: focusNode,
-                          minLines: 1,
-                          maxLines: 5,
-                          textCapitalization: TextCapitalization.sentences,
-                          cursorColor: context.t.accent,
-                          style: TextStyle(fontSize: 15, color: context.t.ink),
-                          decoration: InputDecoration(
-                            hintText: 'Message',
-                            hintStyle: TextStyle(color: context.t.inkFaint),
-                            border: InputBorder.none,
-                            isDense: true,
-                            contentPadding: EdgeInsets.symmetric(vertical: 12),
-                          ),
-                          onSubmitted: (_) => onSend(),
-                        ),
-                      ),
+              child: TextOverIcons(
+                controller: ctrl,
+                text: TextField(
+                  controller: ctrl,
+                  focusNode: focusNode,
+                  minLines: 1,
+                  // Four over the full width and the icons' line: as tall as
+                  // five beside the icons were.
+                  maxLines: 4,
+                  textCapitalization: TextCapitalization.sentences,
+                  cursorColor: context.t.accent,
+                  style: TextStyle(
+                    fontSize: AppType.body,
+                    color: context.t.ink,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: 'Message',
+                    hintMaxLines: 1,
+                    hintStyle: TextStyle(color: context.t.inkFaint),
+                    border: InputBorder.none,
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                  ),
+                  onSubmitted: (_) => onSend(),
+                ),
+                icons: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // Turns into a keyboard key in place while the panel is up.
+                    _FieldAction(
+                      key: const Key('composer-stickers'),
+                      tooltip: stickersOpen ? 'Show keyboard' : 'Stickers',
+                      icon: stickersOpen ? AppIcons.keyboard : AppIcons.emoji,
+                      onTap: onStickers,
                     ),
-                  ),
-                  // Turns into a keyboard key in place while the panel is up.
-                  _FieldAction(
-                    key: const Key('composer-stickers'),
-                    tooltip: stickersOpen ? 'Show keyboard' : 'Stickers',
-                    icon: stickersOpen
-                        ? Icons.keyboard_outlined
-                        : Icons.emoji_emotions_outlined,
-                    onTap: onStickers,
-                  ),
-                  _FieldAction(
-                    key: const Key('composer-camera'),
-                    tooltip: 'Take a photo',
-                    icon: Icons.photo_camera_outlined,
-                    onTap: onCamera,
-                  ),
-                ],
+                    _FieldAction(
+                      key: const Key('composer-camera'),
+                      tooltip: 'Take a photo',
+                      icon: AppIcons.camera,
+                      onTap: onCamera,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -2079,7 +1833,7 @@ class _NormalInputRow extends StatelessWidget {
                               strokeWidth: 2,
                               color: context.t.onAccent,
                             )
-                          : const Icon(Icons.send_rounded, size: 20),
+                          : const Icon(AppIcons.send, size: 20),
                     )
                   : Listener(
                       onPointerDown: onMicPointerDown,
@@ -2103,7 +1857,7 @@ class _NormalInputRow extends StatelessWidget {
                             onLongPressStart: accessibleNavigation
                                 ? null
                                 : onMicLongPressStart,
-                            icon: const Icon(Icons.mic, size: 22),
+                            icon: const Icon(AppIcons.micOn, size: 22),
                           ),
                         ),
                       ),
@@ -2116,181 +1870,66 @@ class _NormalInputRow extends StatelessWidget {
   }
 }
 
-// ── Album preparing row ────────────────────────────────────────────────────
+// ── Media on its way ───────────────────────────────────────────────────────
 
-/// B6: compression runs item by item; the existing floating row says which
-/// one and its cancel drops the whole album (nothing is sent).
-class _AlbumPreparingRow extends StatelessWidget {
-  const _AlbumPreparingRow({
-    required this.index,
-    required this.total,
-    required this.onCancel,
-  });
+/// Above the message field while Android copies the picked files, while media
+/// is made ready, and while a document leaves. Its columns are the field's
+/// own: the ring over the paperclip, the text over the typed text, the ✕ over
+/// the mic, so the rows read as one block.
+class _BusyRow extends StatelessWidget {
+  const _BusyRow({required this.label, this.onCancel});
 
-  final int index;
-  final int total;
-  final VoidCallback onCancel;
+  final String label;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Row(
-        children: [
-          Icon(Icons.photo_library_outlined, color: context.t.inkFaint, size: 22),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              'Preparing ${index + 1} of $total',
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
-            ),
-          ),
-          const SizedBox(width: 12),
-          BusySpinner(size: 16, strokeWidth: 2),
-          const SizedBox(width: 8),
-          IconButton(
-            onPressed: onCancel,
-            tooltip: 'Cancel upload',
-            icon: Icon(Icons.close, color: context.t.inkSoft),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Image upload progress row ──────────────────────────────────────────────
-
-class _ImageUploadRow extends StatelessWidget {
-  const _ImageUploadRow({required this.onCancel});
-
-  final VoidCallback onCancel;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Row(
-        children: [
-          Icon(Icons.image_outlined, color: context.t.inkFaint, size: 22),
-          const SizedBox(width: 12),
-          const Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Sending photo…',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 48),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 48,
+              child: Center(
+                child: BusySpinner(
+                  size: 20,
+                  strokeWidth: 2,
+                  color: context.t.inkSoft,
                 ),
-                SizedBox(height: 6),
-                LinearProgressIndicator(minHeight: 3),
-              ],
+              ),
             ),
-          ),
-          IconButton(
-            onPressed: onCancel,
-            tooltip: 'Cancel upload',
-            icon: Icon(Icons.close, color: context.t.inkSoft),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Video upload progress row ──────────────────────────────────────────────
-
-class _VideoUploadRow extends StatelessWidget {
-  const _VideoUploadRow({required this.progress, required this.onCancel});
-
-  final double progress;
-  final VoidCallback onCancel;
-
-  @override
-  Widget build(BuildContext context) {
-    final pct = (progress * 100).clamp(0, 100).toStringAsFixed(0);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Row(
-        children: [
-          Icon(Icons.videocam_outlined, color: context.t.inkFaint, size: 22),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  children: [
-                    const Text(
-                      'Compressing video…',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(
-                      '$pct%',
-                      style: TextStyle(fontSize: 12, color: context.t.inkFaint),
-                    ),
-                  ],
+            const SizedBox(width: 24),
+            Expanded(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: AppType.subheadline,
+                    height: 20 / AppType.subheadline,
+                    color: context.t.ink,
+                  ),
                 ),
-                const SizedBox(height: 6),
-                LinearProgressIndicator(
-                  value: progress > 0 ? progress : null,
-                  minHeight: 3,
-                ),
-              ],
+              ),
             ),
-          ),
-          IconButton(
-            onPressed: onCancel,
-            tooltip: 'Cancel upload',
-            icon: Icon(Icons.close, color: context.t.inkSoft),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Document upload progress row ───────────────────────────────────────────
-
-class _DocUploadRow extends StatelessWidget {
-  const _DocUploadRow({required this.onCancel});
-
-  final VoidCallback onCancel;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Row(
-        children: [
-          Icon(Icons.attach_file_outlined, color: context.t.inkFaint, size: 22),
-          const SizedBox(width: 12),
-          const Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Sending document…',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+            if (onCancel != null)
+              IconButton(
+                onPressed: onCancel,
+                tooltip: 'Cancel upload',
+                constraints: const BoxConstraints.tightFor(
+                  width: 48,
+                  height: 48,
                 ),
-                SizedBox(height: 6),
-                LinearProgressIndicator(minHeight: 3),
-              ],
-            ),
-          ),
-          IconButton(
-            onPressed: onCancel,
-            tooltip: 'Cancel upload',
-            icon: Icon(Icons.close, color: context.t.inkSoft),
-          ),
-        ],
+                icon: Icon(
+                  AppIcons.close,
+                  size: 18,
+                  color: context.t.inkSoft,
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }

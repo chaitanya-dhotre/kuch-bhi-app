@@ -4,15 +4,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
-import '../../profile/screens/profile_screen.dart' show confirmSignOut;
 import '../providers/auth_provider.dart';
 import '../widgets/auth_text_field.dart';
 import '../widgets/auth_ui.dart';
 import '../widgets/google_sign_in_button.dart';
+import '../widgets/sign_out_sheet.dart';
 
 const kSessionEndedBody = 'Your sign-in on this phone has ended. Sign in to '
     'keep chatting. Your chats, and any messages waiting to send, stay on '
@@ -114,8 +115,8 @@ class _SessionEndedState extends ConsumerState<SessionEndedScreen> {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-                fontSize: 13,
-                height: 18 / 13,
+                fontSize: AppType.footnote,
+                height: 18 / AppType.footnote,
                 color: _error == kVerificationSentCopy ? t.inkSoft : t.error),
           ),
         ),
@@ -261,15 +262,15 @@ class _IdentityRow extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                        fontSize: 15,
-                        height: 22 / 15,
+                        fontSize: AppType.body,
+                        height: 22 / AppType.body,
                         fontWeight: FontWeight.w600,
                         color: t.ink)),
                 Text('@$username',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                        fontSize: 13, height: 18 / 13, color: t.inkSoft)),
+                        fontSize: AppType.subheadline, height: 20 / AppType.subheadline, color: t.inkSoft)),
               ],
             ),
           ),

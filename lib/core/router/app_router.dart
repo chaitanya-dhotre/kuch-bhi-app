@@ -33,6 +33,7 @@ import '../../features/settings/screens/about_screen.dart';
 import '../../features/settings/screens/change_email_screen.dart';
 import '../../features/settings/screens/settings_screen.dart';
 import '../../features/starred_messages/screens/starred_messages_screen.dart';
+import '../theme/page_motion.dart';
 import '../../services/app_config_service.dart';
 import '../../services/encryption_service.dart';
 
@@ -58,6 +59,7 @@ class AppRoutes {
   static const String backupPinRestore  = '/backup-pin/restore';
   static const String backupPinChange   = '/backup-pin/change';
   static const String historyPrompt     = '/backup-pin/history'; // signal P3
+  static const String historyUnlock = '/backup-pin/unlock'; // round 2 D7
   static const String identityPrompt = '/backup-pin/required'; // signal P4
   static const String identityRestore = '/backup-pin/restore-identity'; // P4 §3
   static const String forgotPassword    = '/forgot-password';
@@ -221,6 +223,31 @@ final routerRefreshNotifierProvider =Provider<RouterRefreshNotifier>((ref) {
   return RouterRefreshNotifier(ref);
 });
 
+/// The screens that take each other's place instead of opening one another.
+const _topLevel = {
+  AppRoutes.splash,
+  AppRoutes.login,
+  AppRoutes.home,
+  AppRoutes.sessionEnded,
+  AppRoutes.updateRequired,
+};
+
+/// A route on the app's one page motion.
+GoRoute _page({
+  required String path,
+  required GoRouterWidgetBuilder builder,
+}) => GoRoute(
+  path: path,
+  pageBuilder: (context, state) => KbPage<void>(
+    key: state.pageKey,
+    name: state.name ?? state.path,
+    arguments: {...state.pathParameters, ...state.uri.queryParameters},
+    restorationId: state.pageKey.value,
+    motion: _topLevel.contains(path) ? PageMotion.fade : PageMotion.slide,
+    child: Builder(builder: (context) => builder(context, state)),
+  ),
+);
+
 final appRouterProvider = Provider<GoRouter>((ref) {
   final refreshNotifier = ref.read(routerRefreshNotifierProvider);
   final syncGate = SyncRouteGate();
@@ -253,69 +280,69 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       return syncGate.redirect(state.matchedLocation, auth, syncStatusAsync);
     },
     routes: [
-      GoRoute(
+      _page(
         path: AppRoutes.splash,
         builder: (_, __) => const SplashScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.login,
         builder: (_, __) => const LoginScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.register,
         builder: (_, __) => const RegisterScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.forgotPassword,
         builder: (_, __) => const ForgotPasswordScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.confirmEmail,
         builder: (context, state) => state.extra is ConfirmEmailArgs
             ? ConfirmEmailScreen(args: state.extra! as ConfirmEmailArgs)
             : const LoginScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.changeEmail,
         builder: (_, __) => const ChangeEmailScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.home,
         builder: (_, __) => const HomeScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.profile,
         builder: (_, __) => const ProfileScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.editProfile,
         builder: (_, __) => const EditProfileScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.viewProfile,
         builder: (context, state) => viewProfileFromExtra(state.extra),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.friendRequests,
         builder: (_, __) => const FriendRequestsScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.settings,
         builder: (_, __) => const SettingsScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.appLock,
         builder: (_, __) => const AppLockSettingsScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.accountDeletion,
         builder: (_, __) => const DeleteAccountScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.about,
         builder: (_, __) => const AboutScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.chat,
         builder: (context, state) {
           final conv = state.extra;
@@ -324,25 +351,25 @@ final appRouterProvider = Provider<GoRouter>((ref) {
               : _backToHome(context);
         },
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.starredMessages,
         builder: (context, state) {
           final convId = state.pathParameters['conversationId']!;
           return StarredMessagesScreen(conversationId: convId);
         },
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.mediaDocs,
         builder: (context, state) {
           final convId = state.pathParameters['conversationId']!;
           return MediaDocsScreen(conversationId: convId);
         },
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.createGroup,
         builder: (_, __) => const CreateGroupScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.groupSettings,
         builder: (context, state) {
           final conv = state.extra;
@@ -351,7 +378,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
               : _backToHome(context);
         },
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.backupPinSetup,
         builder: (context, state) {
           return FutureBuilder<bool>(
@@ -366,44 +393,49 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           );
         },
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.backupPinRestore,
         builder: (_, __) => const BackupPinScreen(mode: BackupPinMode.restore),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.sessionEnded,
         builder: (_, __) => const SessionEndedScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.updateRequired,
         builder: (_, __) => const UpdateRequiredScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.ownKeyChanged,
         builder: (_, __) => const OwnKeyChangedScreen(),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.backupPinChange,
         builder: (_, __) => const BackupPinScreen(mode: BackupPinMode.change),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.historyPrompt,
         builder: (_, __) =>
             const BackupPinScreen(mode: BackupPinMode.historyPrompt),
       ),
-      GoRoute(
+      _page(
+        path: AppRoutes.historyUnlock,
+        builder: (_, __) =>
+            const BackupPinScreen(mode: BackupPinMode.unlockHistory),
+      ),
+      _page(
         path: AppRoutes.identityRestore,
         builder: (_, __) =>
             const BackupPinScreen(mode: BackupPinMode.restore),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.identityPrompt,
         builder: (_, __) => const BackupPinScreen(
           mode: BackupPinMode.historyPrompt,
           required: true,
         ),
       ),
-      GoRoute(
+      _page(
         path: AppRoutes.googleOnboarding,
         builder: (context, state) {
           // H2: no prefill (process death) falls back to Login.

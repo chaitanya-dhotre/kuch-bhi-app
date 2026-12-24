@@ -7,12 +7,15 @@ import 'package:intl/intl.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../../core/theme/app_icons.dart';
+import '../../core/theme/app_type.dart';
+import '../../core/theme/page_motion.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/widgets/app_avatar.dart';
 import '../../core/widgets/app_button.dart';
 import '../../core/widgets/app_dialog.dart';
 import '../../core/widgets/app_toast.dart';
-import '../../core/widgets/page_app_bar.dart';
+import '../../core/widgets/floating.dart';
 import '../../data/local/secure_storage/secure_storage_service.dart';
 import '../../data/local/database/contact_key_store.dart';
 import '../../services/app_config_service.dart' show p4RaisedProvider;
@@ -28,7 +31,7 @@ Future<void> openSecurityCode(
   required String name,
   String? avatarUrl,
 }) => Navigator.of(context).push(
-  MaterialPageRoute<void>(
+  KbPageRoute<void>(
     builder: (_) =>
         SecurityCodeScreen(userId: userId, name: name, avatarUrl: avatarUrl),
   ),
@@ -48,8 +51,8 @@ Future<bool> confirmAndAcceptKey(
       context: context,
       title: 'Accept the new code?',
       body:
-          "You had verified $name's old code. Only accept if $name told you "
-          'they reinstalled or started fresh.',
+          "You had checked $name's old code. Only accept the new one if $name "
+          'told you they reinstalled Kuch Bhi or changed phones.',
       confirmLabel: 'Accept',
     );
     if (!ok) return false;
@@ -133,7 +136,7 @@ class SecurityCodeScreen extends ConsumerWidget {
     Future<void> scan(String code) async {
       final scanned = await Navigator.of(
         context,
-      ).push<String>(MaterialPageRoute(builder: (_) => const _ScanCodePage()));
+      ).push<String>(KbPageRoute(builder: (_) => const _ScanCodePage()));
       if (scanned == null || !context.mounted) return;
       final other = v1 ? kSecurityCodeQrPrefix : kSecurityCodeQrPrefixV1;
       if (!scanned.startsWith(prefix)) {
@@ -142,14 +145,14 @@ class SecurityCodeScreen extends ConsumerWidget {
         showToast(
           context,
           scanned.startsWith(other) && !p4Raised
-              ? 'One of you needs to update kuch bhi to compare codes.'
-              : "That's not a kuch bhi security code.",
+              ? 'One of you needs to update Kuch Bhi to compare codes.'
+              : "That's not a Kuch Bhi security code.",
           error: true,
         );
         return;
       }
       if (!v1 && p4Raised) {
-        showToast(context, '$name needs to update kuch bhi first.', error: true);
+        showToast(context, '$name needs to update Kuch Bhi first.', error: true);
         return;
       }
       if (scanned.substring(prefix.length) != code) {
@@ -168,182 +171,190 @@ class SecurityCodeScreen extends ConsumerWidget {
 
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: pageAppBar(context, 'Security code'),
-      body: SafeArea(
-        top: false,
-        child:
-            (pin == null || theirKey == null || myId == null || myKey == null)
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text(
-                    "$name's security code isn't available yet.",
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 15, color: t.inkSoft),
+      body: FloatingPage(
+        title: 'Security code',
+        child: SafeArea(
+          top: false,
+          child:
+              (pin == null || theirKey == null || myId == null || myKey == null)
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text(
+                      "$name's security code isn't available yet.",
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: AppType.subheadline, color: t.inkSoft),
+                    ),
                   ),
-                ),
-              )
-            : FutureBuilder<String>(
-                key: ValueKey('$myKey|$theirKey'),
-                future: v1
-                    ? computeSecurityCodeV1(myId, myKey, userId, theirKey)
-                    : computeSecurityCode(myId, myKey, userId, theirKey),
-                builder: (context, snap) => ListView(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                  children: [
-                    if (pending) ...[
-                      _PendingNote(name: name, since: pin.pendingSince),
+                )
+              : FutureBuilder<String>(
+                  key: ValueKey('$myKey|$theirKey'),
+                  future: v1
+                      ? computeSecurityCodeV1(myId, myKey, userId, theirKey)
+                      : computeSecurityCode(myId, myKey, userId, theirKey),
+                  builder: (context, snap) => ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                    children: [
+                      const TopRoom(),
+                      if (pending) ...[
+                        _PendingNote(name: name, since: pin.pendingSince),
+                        const SizedBox(height: 12),
+                      ],
+                      Center(
+                        child: AppAvatar(
+                          url: avatarUrl,
+                          initials: initialsOf(name),
+                          radius: 28,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'You and $name',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: AppType.body,
+                          height: 22 / AppType.body,
+                          fontWeight: FontWeight.w600,
+                          color: t.ink,
+                        ),
+                      ),
                       const SizedBox(height: 12),
-                    ],
-                    Center(
-                      child: AppAvatar(
-                        url: avatarUrl,
-                        initials: initialsOf(name),
-                        radius: 28,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'You and $name',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 16,
-                        height: 22 / 16,
-                        fontWeight: FontWeight.w600,
-                        color: t.ink,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    _CodeCard(code: snap.data, prefix: prefix),
-                    const SizedBox(height: 12),
-                    Text(
-                      'To check that your chat is private, compare these '
-                      'numbers with $name in person or on a call, or scan '
-                      'their code.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 13,
-                        height: 18 / 13,
-                        color: t.inkSoft,
-                      ),
-                    ),
-                    if (unconfirmed) ...[
+                      _CodeCard(code: snap.data, prefix: prefix),
                       const SizedBox(height: 12),
                       Text(
-                        "$name's code changed and couldn't be confirmed. "
-                        'Check it with $name in person or on a video call.',
-                        key: const ValueKey('security-code-unconfirmed'),
+                        "If these numbers match on $name's phone, nobody else "
+                        'can read this chat. Compare them in person or on a '
+                        "call, or scan $name's code.",
                         textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 13, color: t.ink),
+                        style: TextStyle(
+                          fontSize: AppType.footnote,
+                          height: 18 / AppType.footnote,
+                          color: t.inkSoft,
+                        ),
                       ),
-                    ],
-                    if (!pending && !unconfirmed && pin.verified) ...[
-                      const SizedBox(height: 12),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(Icons.check_circle, color: t.success, size: 22),
-                          const SizedBox(width: 8),
-                          Text(
-                            'Verified',
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                              color: t.ink,
+                      if (unconfirmed) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                          "$name's code changed, and this phone couldn't "
+                          'confirm it. Compare it with $name in person or on a '
+                          'video call before you chat.',
+                          key: const ValueKey('security-code-unconfirmed'),
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: AppType.footnote, color: t.ink),
+                        ),
+                      ],
+                      if (!pending && !unconfirmed && pin.verified) ...[
+                        const SizedBox(height: 12),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(AppIcons.checkCircleOn, color: t.success, size: 22),
+                            const SizedBox(width: 8),
+                            Text(
+                              'Verified',
+                              style: TextStyle(
+                                fontSize: AppType.subheadline,
+                                fontWeight: FontWeight.w600,
+                                color: t.ink,
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
+                      ],
+                      const SizedBox(height: 16),
+                      AppButton(
+                        key: const ValueKey('security-code-scan'),
+                        expanded: true,
+                        onPressed: snap.data == null
+                            ? null
+                            : () => unawaited(scan(snap.data!)),
+                        child: Text("Scan $name's code"),
                       ),
-                    ],
-                    const SizedBox(height: 16),
-                    AppButton(
-                      key: const ValueKey('security-code-scan'),
-                      expanded: true,
-                      onPressed: snap.data == null
-                          ? null
-                          : () => unawaited(scan(snap.data!)),
-                      child: Text("Scan $name's code"),
-                    ),
-                    const SizedBox(height: 8),
-                    if (pending)
-                      AppButton(
-                        key: const ValueKey('security-code-accept'),
-                        variant: AppButtonVariant.secondary,
-                        expanded: true,
-                        onPressed: () async {
-                          final ok = await confirmAndAcceptKey(
-                            context,
-                            ref,
-                            userId: userId,
-                            name: name,
-                          );
-                          if (ok && context.mounted) Navigator.pop(context);
-                        },
-                        child: const Text('Accept new code'),
-                      )
-                    else if (pin.verified && !unconfirmed)
-                      AppButton(
-                        key: const ValueKey('security-code-clear'),
-                        variant: AppButtonVariant.text,
-                        expanded: true,
-                        onPressed: () => ref
-                            .read(contactKeyStoreProvider)
-                            .setVerified(userId, false),
-                        child: const Text('Clear verified'),
-                      )
-                    else
-                      AppButton(
-                        key: const ValueKey('security-code-verify'),
-                        variant: AppButtonVariant.secondary,
-                        expanded: true,
-                        onPressed: () => unawaited(markVerified()),
-                        child: const Text('Mark as verified'),
-                      ),
-                    if (v1) ...[
                       const SizedBox(height: 8),
+                      if (pending)
+                        AppButton(
+                          key: const ValueKey('security-code-accept'),
+                          variant: AppButtonVariant.secondary,
+                          expanded: true,
+                          onPressed: () async {
+                            final ok = await confirmAndAcceptKey(
+                              context,
+                              ref,
+                              userId: userId,
+                              name: name,
+                            );
+                            if (ok && context.mounted) Navigator.pop(context);
+                          },
+                          child: const Text('Accept new code'),
+                        )
+                      else if (pin.verified && !unconfirmed)
+                        AppButton(
+                          key: const ValueKey('security-code-clear'),
+                          variant: AppButtonVariant.text,
+                          expanded: true,
+                          onPressed: () => ref
+                              .read(contactKeyStoreProvider)
+                              .setVerified(userId, false),
+                          child: const Text('Mark as not verified'),
+                        )
+                      else
+                        AppButton(
+                          key: const ValueKey('security-code-verify'),
+                          variant: AppButtonVariant.secondary,
+                          expanded: true,
+                          onPressed: () => unawaited(markVerified()),
+                          child: const Text('Mark as verified'),
+                        ),
+                      if (v1) ...[
+                        const SizedBox(height: 8),
+                        AppButton(
+                          key: const ValueKey('security-code-reset-session'),
+                          variant: AppButtonVariant.text,
+                          expanded: true,
+                          onPressed: () => unawaited(() async {
+                            final ok = await showConfirmDialog(
+                              context: context,
+                              title: 'Fix stuck messages?',
+                              body:
+                                  'Use this if messages from $name keep saying '
+                                  '"Waiting for this message". Your next '
+                                  'message sets up a fresh connection. Nothing '
+                                  "is deleted, and $name won't see anything.",
+                              confirmLabel: 'Fix',
+                            );
+                            if (!ok) return;
+                            await ref
+                                .read(sessionServiceProvider)
+                                .resetSession(userId);
+                            if (context.mounted) {
+                              showToast(
+                                context,
+                                'Done. Send $name a message to finish.',
+                              );
+                            }
+                          }()),
+                          child: const Text('Fix stuck messages'),
+                        ),
+                      ],
                       AppButton(
-                        key: const ValueKey('security-code-reset-session'),
+                        key: const ValueKey('security-code-diagnostics'),
                         variant: AppButtonVariant.text,
                         expanded: true,
                         onPressed: () => unawaited(() async {
-                          final ok = await showConfirmDialog(
-                            context: context,
-                            title: 'Reset secure session?',
-                            body:
-                                'Your next message to $name starts a new '
-                                'session. Use this if messages from $name '
-                                "keep waiting. $name won't see anything.",
-                            confirmLabel: 'Reset',
-                          );
-                          if (!ok) return;
-                          await ref
-                              .read(sessionServiceProvider)
-                              .resetSession(userId);
+                          final text = await ref
+                              .read(identityServiceProvider)
+                              .diagnostics(userId);
+                          await Clipboard.setData(ClipboardData(text: text));
                           if (context.mounted) {
-                            showToast(context, 'Secure session reset.');
+                            showToast(context, 'Technical details copied.');
                           }
                         }()),
-                        child: const Text('Reset secure session'),
+                        child: const Text('Copy technical details'),
                       ),
                     ],
-                    AppButton(
-                      key: const ValueKey('security-code-diagnostics'),
-                      variant: AppButtonVariant.text,
-                      expanded: true,
-                      onPressed: () => unawaited(() async {
-                        final text = await ref
-                            .read(identityServiceProvider)
-                            .diagnostics(userId);
-                        await Clipboard.setData(ClipboardData(text: text));
-                        if (context.mounted) {
-                          showToast(context, 'Diagnostics copied.');
-                        }
-                      }()),
-                      child: const Text('Copy diagnostics'),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+        ),
       ),
     );
   }
@@ -369,12 +380,12 @@ class _PendingNote extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.info_outline, size: 18, color: t.accentText),
+          Icon(AppIcons.info, size: 18, color: t.accentText),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
               "$name's code changed$when. These are the new numbers.",
-              style: TextStyle(fontSize: 13, height: 18 / 13, color: t.ink),
+              style: TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.ink),
             ),
           ),
         ],
@@ -409,8 +420,8 @@ class _CodeCard extends StatelessWidget {
               child: LayoutBuilder(
                 builder: (context, box) {
                   final style = TextStyle(
-                    fontSize: 15,
-                    height: 22 / 15,
+                    fontSize: AppType.subheadline,
+                    height: 22 / AppType.subheadline,
                     color: t.ink,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   );
@@ -500,29 +511,31 @@ class _ScanCodePageState extends State<_ScanCodePage> {
     final t = context.t;
     return Scaffold(
       backgroundColor: t.bg,
-      appBar: pageAppBar(context, 'Scan their code'),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
-          child: MobileScanner(
-            errorBuilder: (context, error, child) {
-              if (!_done) {
+      body: FloatingPage(
+        title: 'Scan their code',
+        child: SafeArea(
+          minimum: const EdgeInsets.all(16),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
+            child: MobileScanner(
+              errorBuilder: (context, error, child) {
+                if (!_done) {
+                  _done = true;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!context.mounted) return;
+                    showToast(context, "Couldn't open the camera.", error: true);
+                    Navigator.of(context).pop();
+                  });
+                }
+                return ColoredBox(color: t.surface2);
+              },
+              onDetect: (capture) {
+                final raw = capture.barcodes.firstOrNull?.rawValue;
+                if (_done || raw == null) return;
                 _done = true;
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (!context.mounted) return;
-                  showToast(context, "Couldn't open the camera.", error: true);
-                  Navigator.of(context).pop();
-                });
-              }
-              return ColoredBox(color: t.surface2);
-            },
-            onDetect: (capture) {
-              final raw = capture.barcodes.firstOrNull?.rawValue;
-              if (_done || raw == null) return;
-              _done = true;
-              Navigator.of(context).pop(raw);
-            },
+                Navigator.of(context).pop(raw);
+              },
+            ),
           ),
         ),
       ),

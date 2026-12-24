@@ -17,12 +17,16 @@ class AppButton extends StatelessWidget {
     this.variant = AppButtonVariant.primary,
     this.busy = false,
     this.expanded = false,
+    this.radius = WarmPopTokens.radiusMd,
   });
   final VoidCallback? onPressed;
   final Widget child;
   final AppButtonVariant variant;
   final bool busy;
   final bool expanded;
+
+  /// Inside a rounder surface: that one's radius less the gap to it.
+  final double radius;
 
   @override
   Widget build(BuildContext context) {
@@ -31,10 +35,8 @@ class AppButton extends StatelessWidget {
     // The busy ring takes the label's colour, never accent on an accent fill.
     final label = variant == AppButtonVariant.primary ? t.onAccent : t.ink;
     final content = busy ? BusySpinner(color: label) : child;
-    final base = TextStyle(
-      fontSize: 15,
-      height: 22 / 15,
-      fontWeight: FontWeight.w600,
+    // A button's textStyle replaces the theme's, so it must name the app font.
+    final base = Theme.of(context).textTheme.labelLarge!.copyWith(
       color: enabled ? null : t.inkFaint, // disabled: inkFaint on surface2
     );
 
@@ -47,7 +49,7 @@ class AppButton extends StatelessWidget {
           disabledBackgroundColor: t.surface2,
           minimumSize: const Size(0, 48),
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
+            borderRadius: BorderRadius.circular(radius),
           ),
           textStyle: base,
         ),
@@ -61,7 +63,7 @@ class AppButton extends StatelessWidget {
           disabledBackgroundColor: t.surface2,
           minimumSize: const Size(0, 48),
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
+            borderRadius: BorderRadius.circular(radius),
           ),
           textStyle: base,
         ),
@@ -77,7 +79,7 @@ class AppButton extends StatelessWidget {
           minimumSize: const Size(0, 48),
           side: BorderSide(color: enabled ? t.line : t.surface2, width: 1.5),
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
+            borderRadius: BorderRadius.circular(radius),
           ),
           textStyle: base,
         ),
@@ -93,7 +95,7 @@ class AppButton extends StatelessWidget {
           minimumSize: const Size(0, 48),
           side: BorderSide(color: enabled ? t.error : t.surface2, width: 1.5),
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(WarmPopTokens.radiusMd),
+            borderRadius: BorderRadius.circular(radius),
           ),
           textStyle: base,
         ),

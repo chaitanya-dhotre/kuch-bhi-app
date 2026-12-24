@@ -3,25 +3,14 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
+import '../../../core/theme/app_icons.dart';
 import '../../../core/theme/tokens.dart';
+import 'chat_look_scope.dart';
 import 'delivery_tick.dart';
-import '../message_offline_policy.dart';
 
-String? compactExpiryLabel(DateTime? expiresAt) {
-  if (expiresAt == null) return null;
-  final remaining = expiresAt.difference(DateTime.now());
-  if (remaining.isNegative || remaining.inDays > 7) return null;
-  if (remaining.inHours < 24) {
-    final hours = remaining.inHours < 1 ? 1 : remaining.inHours;
-    return '${hours}h';
-  }
-  final days = remaining.inDays < 1 ? 1 : remaining.inDays;
-  return '${days}d';
-}
-
-/// The fullscreen viewer's line saying when the server drops the media.
-/// Same thresholds as [compactExpiryLabel], but always shown (null only when
-/// there is no date or it has passed).
+/// The fullscreen viewer's line: how long the server keeps its copy (null
+/// without a date, or once it has passed). It only shows when the file is
+/// already on the phone, so it must not sound like the photo itself will go.
 String? viewerExpiryLabel(DateTime? expiresAt, {DateTime? now}) {
   if (expiresAt == null) return null;
   now ??= DateTime.now();
@@ -29,15 +18,15 @@ String? viewerExpiryLabel(DateTime? expiresAt, {DateTime? now}) {
   if (remaining.isNegative) return null;
   if (remaining.inDays > 7) {
     final local = expiresAt.toLocal();
-    final pattern = local.year == now.toLocal().year ? 'MMM d' : 'MMM d, yyyy';
-    return 'Expires ${DateFormat(pattern).format(local)}';
+    final pattern = local.year == now.toLocal().year ? 'd MMM' : 'd MMM y';
+    return 'On the server until ${DateFormat(pattern).format(local)}';
   }
   if (remaining.inHours < 24) {
     final hours = remaining.inHours < 1 ? 1 : remaining.inHours;
-    return 'Expires in $hours ${hours == 1 ? 'hour' : 'hours'}';
+    return 'On the server for $hours more ${hours == 1 ? 'hour' : 'hours'}';
   }
   final days = remaining.inDays;
-  return 'Expires in $days ${days == 1 ? 'day' : 'days'}';
+  return 'On the server for $days more ${days == 1 ? 'day' : 'days'}';
 }
 
 /// Shared geometry for every non-system chat message surface (chat calm
@@ -51,6 +40,9 @@ class ChatBubbleGeometry {
   /// C1 / C2: between bubbles of one run, and before a new run.
   static const double runGap = 2;
   static const double newRunGap = 12;
+
+  /// Inside a run, before a reply's quote.
+  static const double quoteGap = 8;
 
   /// B2: the time line sits this far under a run's last bubble.
   static const double metaGap = 4;
@@ -89,6 +81,13 @@ class ChatBubbleGeometry {
   /// A5: album tile height.
   static double albumTileHeight(double width) => 0.72 * width;
 
+  /// The height of the time line with its gap: what a run's last bubble gives
+  /// up when another one joins below it.
+  static double metaHeight(BuildContext context) =>
+      metaGap +
+      MediaQuery.textScalerOf(context).scale(timestampFontSize) *
+          timestampLineHeight;
+
   static double maxWidth(BuildContext context) =>
       textMaxWidth(MediaQuery.sizeOf(context).width);
 
@@ -115,25 +114,25 @@ class ChatBubbleGeometry {
   }
 }
 
-/// K2 (mascot spec §K2): while on, every bubble shows its time and ticks,
-/// not only a run's last one. Only shows (V2): nothing is sent or saved.
-class ChatInfoMode extends InheritedWidget {
-  const ChatInfoMode({super.key, required this.on, required super.child});
-
-  final bool on;
-
-  static bool of(BuildContext context) =>
-      context.dependOnInheritedWidgetOfExactType<ChatInfoMode>()?.on ?? false;
-
-  @override
-  bool updateShouldNotify(ChatInfoMode old) => on != old.on;
-}
-
 /// The single outer frame used by text, media, voice, and documents. It
-/// holds only content: the time lives on the line under the run (B2).
+/// holds only content: the time lives on the line under the run (B2). In a
+/// chat that hides its messages ([ChatLookScope]) it covers that content, so
+/// every kind of bubble is hidden without knowing about it.
 class ChatBubbleFrame extends StatelessWidget {
   /// Motion C1: the [MetaData] tag on the bubble's own box.
   static const box = #chatBubbleBox;
+
+  /// Your own bubble's fill: the chat's colour.
+  static Color ownFill(BuildContext context) =>
+      ChatLookScope.maybeOf(context)?.look.colour.of(context) ??
+      context.t.bubbleMine;
+
+  /// Small grey text in a bubble. On the dark own fills the usual one has
+  /// under 4.5:1.
+  static Color softInk(BuildContext context, {required bool isMine}) =>
+      isMine && Theme.of(context).brightness == Brightness.dark
+      ? WarmPopTokens.inkSoftOwnDark
+      : context.t.inkSoft;
 
   const ChatBubbleFrame({
     super.key,
@@ -167,7 +166,17 @@ class ChatBubbleFrame extends StatelessWidget {
       isMine: isMine,
       runStart: runStart,
     );
-    Widget content = child;
+    final media = chrome && padding == EdgeInsets.zero;
+    Widget content = HiddenContent(
+      as: !chrome
+          ? HiddenAs.patch
+          : media
+          ? HiddenAs.block
+          : width != null
+          ? HiddenAs.file
+          : HiddenAs.bars,
+      child: child,
+    );
     if (padding != null) content = Padding(padding: padding!, child: content);
     if (width != null) content = SizedBox(width: width, child: content);
     if (chrome) {
@@ -191,15 +200,18 @@ class ChatBubbleFrame extends StatelessWidget {
             ),
             foregroundDecoration: chrome
                 ? BoxDecoration(
-                    border:
-                        border ??
-                        (!isMine && light ? Border.all(color: t.line) : null),
+                    border: media && ChatLookScope.hides(context)
+                        ? Border.all(color: t.line)
+                        : border ??
+                              (!isMine && light
+                                  ? Border.all(color: t.line)
+                                  : null),
                     borderRadius: bubbleRadius,
                   )
                 : null,
             decoration: chrome
                 ? BoxDecoration(
-                    color: background ?? (isMine ? t.bubbleMine : t.surface),
+                    color: background ?? (isMine ? ownFill(context) : t.surface),
                     borderRadius: bubbleRadius,
                   )
                 : null,
@@ -235,7 +247,7 @@ class ChatBubbleTimestamp extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (starred) ...[
-            Icon(Icons.star_rounded, size: 12, color: t.inkSoft),
+            Icon(AppIcons.starOn, size: 12, color: t.inkSoft),
             const SizedBox(width: 2),
           ],
           if (createdAt != null)
@@ -281,53 +293,8 @@ class MediaOverlayPill extends StatelessWidget {
   );
 }
 
-/// Compact expiry affordance for media overlays.
-///
-/// The widget is positioned so media stacks can add it directly as a child,
-/// matching the chat spec's top-right placement.
-class ExpiryBadge extends StatelessWidget {
-  const ExpiryBadge({super.key, required this.label, this.bottomLeft = false});
-
-  final String label;
-
-  /// An album keeps top-right for its count pill (12.5 D2).
-  final bool bottomLeft;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.t;
-    return Positioned(
-      top: bottomLeft ? null : 6,
-      right: bottomLeft ? null : 6,
-      left: bottomLeft ? 8 : null,
-      bottom: bottomLeft ? 8 : null,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: const BoxDecoration(
-          borderRadius: BorderRadius.all(Radius.circular(999)),
-        ).copyWith(color: t.accentSoft),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.timer_outlined, size: 11, color: t.accentPressed),
-            const SizedBox(width: 4),
-            Text(
-              label,
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                color: t.ink,
-                fontSize: 10,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// Centre disc on a media bubble: play, or download when the full file is
-/// not on the phone yet (the thumbnail alone must not look loaded).
+/// Centre disc on a media bubble: play, or the upload's ✕. A file that is not
+/// on the phone gets a `MediaDownloadPill` instead.
 class MediaDisc extends StatelessWidget {
   const MediaDisc({
     super.key,
@@ -354,79 +321,6 @@ class MediaDisc extends StatelessWidget {
         ),
         child: Icon(icon, color: foreground ?? Colors.white, size: iconSize),
       ),
-    );
-  }
-}
-
-/// Shared expired-media placeholder for every media type.
-class ExpiredPlaceholder extends StatelessWidget {
-  const ExpiredPlaceholder({
-    super.key,
-    required this.glyph,
-    this.decorate = true,
-    this.inline = false,
-    this.ink,
-  });
-
-  final IconData glyph;
-  final bool decorate;
-
-  /// A left-aligned row, for full-width voice and document bubbles.
-  final bool inline;
-
-  /// Ink override; null = inkSoft (ink on the tint, chat calm E7).
-  final Color? ink;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = context.t;
-    final dimmedInk = ink ?? t.inkSoft.withValues(alpha: 0.5);
-    if (inline) {
-      return SizedBox(
-        height: ChatBubbleGeometry.leadingSize,
-        child: Row(
-          children: [
-            Icon(glyph, color: ink ?? t.inkSoft, size: 20),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                kMediaExpired,
-                style: TextStyle(
-                  color: ink ?? t.inkSoft,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
-    }
-    final content = Column(
-      mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Icon(glyph, color: dimmedInk, size: 20),
-        const SizedBox(height: 5),
-        Text(
-          kMediaExpired,
-          style: Theme.of(context).textTheme.labelSmall?.copyWith(
-            color: dimmedInk,
-            fontSize: 12,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ],
-    );
-    if (!decorate) return content;
-    return Container(
-      alignment: Alignment.center,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: t.surface2,
-        borderRadius: BorderRadius.circular(WarmPopTokens.radiusBubble),
-      ),
-      child: content,
     );
   }
 }

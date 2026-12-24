@@ -19,4 +19,7 @@ class AppSettingsKeys {
   static const String notificationsEnabled = 'notifications_enabled';
   static const String defaultMediaQuality = 'default_media_quality';
   static const String lastSyncAt = 'last_sync_at';
+
+  /// 'false' = typing is neither sent nor shown.
+  static const String showTyping = 'show_typing';
 }

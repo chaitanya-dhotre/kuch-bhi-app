@@ -7,8 +7,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../../core/constants/app_strings.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/utils/username_rules.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_avatar.dart';
 import '../../../core/widgets/app_button.dart';
@@ -17,6 +19,7 @@ import '../../../core/widgets/app_field.dart';
 import '../../../core/widgets/app_sheet.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../core/widgets/photo_picker_badge.dart';
+import '../../../core/widgets/status_banner.dart';
 import '../../../domain/entities/user.dart';
 import '../../../domain/repositories/auth_repository.dart';
 import '../../../features/auth/providers/auth_provider.dart';
@@ -115,20 +118,20 @@ class _EditProfileScreenState extends ConsumerState<EditProfileScreen> {
         children: [
           SheetActionRow(
             key: const ValueKey('photo-sheet-gallery'),
-            icon: Icons.photo_library_outlined,
+            icon: AppIcons.photos,
             label: 'Choose from gallery',
             onTap: () => Navigator.of(sheetContext).pop('gallery'),
           ),
           SheetActionRow(
             key: const ValueKey('photo-sheet-camera'),
-            icon: Icons.photo_camera_outlined,
+            icon: AppIcons.camera,
             label: 'Take photo',
             onTap: () => Navigator.of(sheetContext).pop('camera'),
           ),
           if (hasPhoto)
             SheetActionRow(
               key: const ValueKey('photo-sheet-remove'),
-              icon: Icons.delete_outline,
+              icon: AppIcons.delete,
               label: 'Remove photo',
               destructive: true,
               onTap: () => Navigator.of(sheetContext).pop('remove'),
@@ -154,7 +157,7 @@ class _EditProfileScreenState extends ConsumerState<EditProfileScreen> {
       title: 'Remove profile photo?',
       body: 'Friends will see your initials after you save.',
       confirmLabel: 'Remove',
-      confirmIcon: Icons.delete_outline,
+      confirmIcon: AppIcons.delete,
       destructive: true,
     );
     if (!ok || !mounted) return;
@@ -252,7 +255,10 @@ class _EditProfileScreenState extends ConsumerState<EditProfileScreen> {
     if (user == null) {
       return Scaffold(
         backgroundColor: t.bg,
-        appBar: pageAppBar(context, 'Edit profile'),
+        body: FloatingPage(
+          title: 'Edit profile',
+          child: const SizedBox.shrink(),
+        ),
       );
     }
 
@@ -269,150 +275,143 @@ class _EditProfileScreenState extends ConsumerState<EditProfileScreen> {
       },
       child: Scaffold(
         backgroundColor: t.bg,
-        appBar: pageAppBar(context, 'Edit profile', actions: [
-          // I2: offline dims Save exactly once, with one hint below.
-          Opacity(
-            opacity: online ? 1 : .38,
-            child: AppButton(
-              variant: AppButtonVariant.text,
-              onPressed: canSave ? _save : null,
-              busy: _saving,
-              child: const Text('Save'),
-            ),
-          ),
-          const SizedBox(width: 8),
-        ]),
-        body: Column(
-          children: [
-            if (_stripVisible)
-              Container(
-                width: double.infinity,
-                color: t.accentSoft,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Row(
-                  children: [
-                    Icon(Icons.cloud_off_outlined, size: 18, color: t.inkSoft),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        kOfflineActionsCopy,
-                        style: TextStyle(fontSize: 13, color: t.ink),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            if (!online)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    kOfflineActionHint,
-                    style: TextStyle(
-                        fontSize: 13, height: 18 / 13, color: t.inkSoft),
+        body: FloatingPage(
+          title: 'Edit profile',
+          actions: [
+            // I2: offline dims Save exactly once, with one hint below.
+            Opacity(
+              opacity: online ? 1 : .38,
+              child: FloatingSurface(
+                child: Container(
+                  height: kFloatingSize,
+                  // 16 around the word, with the button's own 12.
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: AppButton(
+                    variant: AppButtonVariant.text,
+                    onPressed: canSave ? _save : null,
+                    busy: _saving,
+                    child: const Text('Save'),
                   ),
-                ),
-              ),
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Center(
-                      child: Semantics(
-                        button: true,
-                        label: 'Change profile photo',
-                        excludeSemantics: true,
-                        child: GestureDetector(
-                          onTap: _openPhotoSheet,
-                          child: Stack(
-                            children: [
-                              AnimatedSwitcher(
-                                duration: reduceMotion
-                                    ? Duration.zero
-                                    : WarmPopTokens.motionFast,
-                                child: AppAvatar(
-                                  key: ValueKey(
-                                      _pickedImage?.path ?? avatarUrl ?? ''),
-                                  image: _pickedImage != null
-                                      ? FileImage(_pickedImage!)
-                                      : null,
-                                  url: avatarUrl,
-                                  initials: initialsOf(user.displayName),
-                                  radius: 48,
-                                ),
-                              ),
-                              Positioned(
-                                bottom: 0,
-                                right: 0,
-                                child: PhotoPickerBadge(onTap: _openPhotoSheet),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 32),
-                    TextField(
-                      controller: _nameController,
-                      readOnly: _saving,
-                      maxLength: 50,
-                      textCapitalization: TextCapitalization.words,
-                      textInputAction: TextInputAction.next,
-                      style: TextStyle(fontSize: 15, height: 22 / 15, color: t.ink),
-                      onChanged: (_) => _edited('name'),
-                      decoration: appFieldDecoration(context, label: 'Display name')
-                          .copyWith(
-                        error: _touched.contains('name') && _nameError != null
-                            ? appFieldError(context, _nameError!)
-                            : null,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: _usernameController,
-                      readOnly: _saving,
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      textInputAction: TextInputAction.next,
-                      style: TextStyle(fontSize: 15, height: 22 / 15, color: t.ink),
-                      onChanged: (_) => _edited('username'),
-                      decoration: appFieldDecoration(
-                        context,
-                        label: 'Username',
-                        helper: 'Letters, numbers and underscores',
-                        prefixText: '@',
-                      ).copyWith(
-                        error: (_touched.contains('username') ||
-                                    _takenUsername != null) &&
-                                _usernameError != null
-                            ? appFieldError(context, _usernameError!)
-                            : null,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: _aboutController,
-                      readOnly: _saving,
-                      maxLength: 150,
-                      maxLines: 3,
-                      textInputAction: TextInputAction.done,
-                      style: TextStyle(fontSize: 15, height: 22 / 15, color: t.ink),
-                      onChanged: (_) => _edited('about'),
-                      decoration: appFieldDecoration(
-                        context,
-                        label: 'About',
-                        hint: 'A line about you',
-                      ),
-                    ),
-                  ],
                 ),
               ),
             ),
           ],
+          below: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              OfflineNote(visible: _stripVisible),
+              if (!online)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                  child: Text(
+                    kOfflineActionHint,
+                    textAlign: TextAlign.end,
+                    style: TextStyle(
+                      fontSize: AppType.footnote,
+                      height: 18 / AppType.footnote,
+                      color: t.inkSoft,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const TopRoom(),
+                Center(
+                  child: Semantics(
+                    button: true,
+                    label: 'Change profile photo',
+                    excludeSemantics: true,
+                    child: GestureDetector(
+                      onTap: _openPhotoSheet,
+                      child: Stack(
+                        children: [
+                          AnimatedSwitcher(
+                            duration: reduceMotion
+                                ? Duration.zero
+                                : WarmPopTokens.motionFast,
+                            child: AppAvatar(
+                              key: ValueKey(
+                                  _pickedImage?.path ?? avatarUrl ?? ''),
+                              image: _pickedImage != null
+                                  ? FileImage(_pickedImage!)
+                                  : null,
+                              url: avatarUrl,
+                              initials: initialsOf(user.displayName),
+                              radius: 48,
+                            ),
+                          ),
+                          Positioned(
+                            bottom: 0,
+                            right: 0,
+                            child: PhotoPickerBadge(onTap: _openPhotoSheet),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 32),
+                TextField(
+                  controller: _nameController,
+                  readOnly: _saving,
+                  maxLength: 50,
+                  textCapitalization: TextCapitalization.words,
+                  textInputAction: TextInputAction.next,
+                  style: TextStyle(fontSize: AppType.body, height: 22 / AppType.body, color: t.ink),
+                  onChanged: (_) => _edited('name'),
+                  decoration: appFieldDecoration(context, label: 'Display name')
+                      .copyWith(
+                    error: _touched.contains('name') && _nameError != null
+                        ? appFieldError(context, _nameError!)
+                        : null,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: _usernameController,
+                  readOnly: _saving,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  textInputAction: TextInputAction.next,
+                  style: TextStyle(fontSize: AppType.body, height: 22 / AppType.body, color: t.ink),
+                  onChanged: (_) => _edited('username'),
+                  decoration: appFieldDecoration(
+                    context,
+                    label: 'Username',
+                    helper: 'Letters, numbers and underscores',
+                    prefixText: '@',
+                  ).copyWith(
+                    error: (_touched.contains('username') ||
+                                _takenUsername != null) &&
+                            _usernameError != null
+                        ? appFieldError(context, _usernameError!)
+                        : null,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: _aboutController,
+                  readOnly: _saving,
+                  maxLength: 150,
+                  maxLines: 3,
+                  textInputAction: TextInputAction.done,
+                  style: TextStyle(fontSize: AppType.body, height: 22 / AppType.body, color: t.ink),
+                  onChanged: (_) => _edited('about'),
+                  decoration: appFieldDecoration(
+                    context,
+                    label: 'About',
+                    hint: 'A line about you',
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

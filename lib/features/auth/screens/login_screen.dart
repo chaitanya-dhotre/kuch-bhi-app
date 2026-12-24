@@ -4,11 +4,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_toast.dart';
 import '../../../infrastructure/offline/connectivity_signal.dart';
-import '../../mascot/capy_spots.dart';
+import '../../mascot/capy.dart';
 import '../providers/auth_provider.dart';
 import 'confirm_email_screen.dart';
 import '../widgets/auth_text_field.dart';
@@ -136,8 +137,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     const SizedBox(height: 48),
-                    // Mascot slot (art stays swappable).
-                    Center(child: capySpot('X1').build()),
+                    const Center(child: Capy(CapyAct.wave, size: 112)),
                     const SizedBox(height: 16),
                     const AuthTitle('Welcome back'),
                     const SizedBox(height: 4),
@@ -208,8 +208,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         padding: const EdgeInsets.symmetric(horizontal: 12),
                         child: Text('or',
                             style: TextStyle(
-                                fontSize: 13,
-                                height: 18 / 13,
+                                fontSize: AppType.footnote,
+                                height: 18 / AppType.footnote,
                                 color: t.inkSoft)),
                       ),
                       Expanded(child: Container(height: 1, color: t.line)),

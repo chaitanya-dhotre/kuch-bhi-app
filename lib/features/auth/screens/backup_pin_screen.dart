@@ -8,13 +8,15 @@ import 'package:intl/intl.dart';
 
 import '../../../core/constants/app_strings.dart';
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../../../core/theme/tokens.dart';
 import '../../../core/utils/recovery_key.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_dialog.dart';
 import '../../../core/widgets/app_field.dart';
 import '../../../core/widgets/app_toast.dart';
-import '../../../core/widgets/page_app_bar.dart';
+import '../../../core/widgets/floating.dart';
 import '../../../core/widgets/section_header.dart';
 import '../../../data/local/database/app_database.dart';
 import '../../../domain/repositories/message_repository.dart';
@@ -26,6 +28,7 @@ import '../../../services/history_backup_service.dart';
 import '../../../services/signal_providers.dart';
 import '../../app_lock/app_lock_controller.dart';
 import '../../mascot/capy.dart';
+import '../../mascot/capy_speech.dart';
 import '../../settings/widgets/font_choice_group.dart';
 import '../../settings/widgets/notifications_status_row.dart';
 import '../../settings/widgets/theme_mode_group.dart';
@@ -34,7 +37,9 @@ import '../providers/encryption_sync_provider.dart';
 import '../widgets/auth_text_field.dart';
 import '../widgets/auth_ui.dart';
 
-enum BackupPinMode { setup, restore, change, historyPrompt }
+/// [unlockHistory]: signed back in on the same phone, so only the history
+/// backup's keys are missing (round 2 D7).
+enum BackupPinMode { setup, restore, change, historyPrompt, unlockHistory }
 
 /// High-level restore steps. Drives the loading overlay message + icon so
 /// the user gets continuous feedback during restore (which can take
@@ -42,6 +47,7 @@ enum BackupPinMode { setup, restore, change, historyPrompt }
 enum RestorePhase {
   idle,
   deriving, // Opening the key backup (PBKDF2 for a legacy PIN)
+  openingBackup, // Downloading and opening the history backup's chunks
   finalisingKey, // Saving decrypted key to secure storage
   fetchingConvs, // Re-downloading the conversation list
   downloadingMsgs, // Paging through all messages across conversations
@@ -58,14 +64,16 @@ extension _RestorePhaseCopy on RestorePhase {
         return '';
       case RestorePhase.deriving:
         return 'Checking your key…';
+      case RestorePhase.openingBackup:
+        return 'Opening your history backup…';
       case RestorePhase.finalisingKey:
         return 'Unlocking your account…';
       case RestorePhase.fetchingConvs:
-        return 'Loading your conversations…';
+        return 'Loading your chats…';
       case RestorePhase.downloadingMsgs:
         return 'Downloading messages…';
       case RestorePhase.decrypting:
-        return 'Decrypting your messages…';
+        return 'Unlocking your messages…';
       case RestorePhase.waitingForNetwork:
         return "You're offline.";
       case RestorePhase.ready:
@@ -93,7 +101,7 @@ String backupErrorCopy(
   bool startingFresh = false,
 }) {
   if (error is KeyMismatchException) {
-    return "This phone's key isn't your account's current key, so your backup wasn't changed.";
+    return 'Your account has since been set up on another phone, so nothing was changed.';
   }
   if (startingFresh) {
     return "Couldn't start fresh. Check your connection and try again.";
@@ -164,6 +172,9 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
   // continuous feedback instead of a static "Processing key derivation…"
   // string for the entire restore workflow.
   RestorePhase _restorePhase = RestorePhase.idle;
+
+  /// How much of the history backup is open, 0–1 (0 = none, or no backup).
+  double _backupOpened = 0;
   int _convIndex = 0;
   int _convTotal = 0;
   int _msgCurrent = 0;
@@ -181,6 +192,9 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
   final _checkFocus = FocusNode();
   final _usernameHint = TextEditingController();
 
+  bool get _isPrompt =>
+      widget.mode == BackupPinMode.historyPrompt ||
+      widget.mode == BackupPinMode.unlockHistory;
   bool get _online => ref.read(isOnlineProvider).valueOrNull ?? true;
   bool get _matches =>
       _recoveryKey != null &&
@@ -316,8 +330,30 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
   /// The checked current recovery key (change mode), until the save.
   String? _currentKey;
 
+  /// Unlock mode (round 2 D7): the key pair and the identity never left this
+  /// phone, so only the history backup is opened and nothing is published.
+  Future<void> _unlockHistory() async {
+    _restorePhase = RestorePhase.deriving;
+    _restoreStartedAt = DateTime.now();
+    final key = await _checkTypedKey();
+    if (key == null || !mounted) return;
+    setState(() => _isLoading = true);
+    final error = await _restoreHistoryBackup(key, newPhone: false);
+    if (!mounted) return;
+    if (error != null) {
+      setState(() {
+        _isLoading = false;
+        _cardError = backupErrorCopy(error, restoring: true);
+      });
+      return;
+    }
+    ref.invalidate(historyBackupHomeProvider);
+    return _restoreHistory();
+  }
+
   /// "Later": the prompt goes; a lasting banner stays until it's done.
   Future<void> _later() async {
+    if (widget.mode == BackupPinMode.unlockHistory) return _leave();
     await ref
         .read(appDatabaseProvider)
         .settingsDao
@@ -338,12 +374,16 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
   /// confirms it's the owner, then a new key is made. Before a reset key
   /// exists (all of P3) nothing on the server needs the lost key.
   Future<void> _noKey() async {
+    final locked = await ref.read(historyBackupServiceProvider).restoreOwed();
+    if (!mounted) return;
     final ok = await showConfirmDialog(
       context: context,
       title: 'Make a new recovery key?',
-      body:
-          'Your old recovery key stops working, and your history backup '
-          'starts again under the new one. Your messages stay on this phone.',
+      body: locked
+          ? kNewKeyLockedBody
+          : 'Your old recovery key stops working, and your history backup '
+                'starts again under the new one. Your messages stay on this '
+                'phone.',
       confirmLabel: 'Make a new key',
     );
     if (!ok || !mounted) return;
@@ -438,9 +478,20 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
     final enc = ref.read(encryptionServiceProvider);
     final identity = ref.read(identityServiceProvider);
     try {
+      final current = _currentKey;
+      // Round 2 D7: older messages are still locked here and only the current
+      // key opens them, so they come back before the key changes.
+      if (current != null &&
+          await ref.read(historyBackupServiceProvider).restoreOwed()) {
+        await ref.read(historyBackupServiceProvider).restore(current);
+        unawaited(
+          ref
+              .read(messageRepositoryProvider)
+              .syncAllHistory(net: ref.read(connectivitySignalProvider)),
+        );
+      }
       // Signal P4 (§7 step 2): with the current key, the server's reset key
       // moves first, so a failed publish changes nothing here.
-      final current = _currentKey;
       if (current != null && await identity.hasServerResetKey()) {
         await identity.changeResetKey(current, key);
       }
@@ -494,6 +545,8 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
           deleteOld: !_noCurrentKey || needsOperator,
           deleteOldNow: _noCurrentKey && !needsOperator,
         );
+        // The key that opens the older messages is lost: stop asking for it.
+        if (_noCurrentKey || _isStartingFresh) await backup.settleRestore();
         unawaited(backup.upload());
         if (needsOperator && mounted) {
           showToast(context, kAskOperatorNewRecoveryKey);
@@ -518,7 +571,7 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
       context.pop();
       return;
     }
-    if (widget.mode == BackupPinMode.historyPrompt) {
+    if (_isPrompt) {
       showToast(context, 'History backup is on.');
       _leave();
       return;
@@ -620,19 +673,30 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
     }
   }
 
-  Future<void> _restoreHistoryBackup(String key) async {
+  /// Null, or what stopped it. [newPhone]: also publish the new identity.
+  Future<Object?> _restoreHistoryBackup(
+    String key, {
+    bool newPhone = true,
+  }) async {
     final HistoryBackupService backup;
     final HistoryRestoreReport report;
+    // The key is accepted: the capybara tosses it and the bar comes in.
+    setState(() => _restorePhase = RestorePhase.openingBackup);
     try {
       backup = ref.read(historyBackupServiceProvider);
-      report = await backup.restore(key);
+      report = await backup.restore(
+        key,
+        onProgress: (f) {
+          if (mounted) setState(() => _backupOpened = f);
+        },
+      );
     } catch (e) {
       // History sync still brings every pre-switch row back.
       debugPrint('[Restore] history backup failed: ${e.runtimeType}');
-      await _publishReset(key);
-      return;
+      if (newPhone) await _publishReset(key);
+      return e;
     }
-    await _publishReset(key);
+    if (newPhone) await _publishReset(key);
     debugPrint('[Restore] history backup: ${report.messages} keys, '
         '${report.unopenable.length} epochs not opened');
     if (report.unopenable.isNotEmpty && mounted) {
@@ -651,6 +715,7 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
         }
       }
     }
+    return null;
   }
 
   /// The restore continuation: re-download + decrypt the full history now
@@ -734,6 +799,13 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
     } catch (e) {
       debugPrint('[Restore] history sync failed: $e');
     }
+    // Everything is in. The capybara celebrates before Home takes over; the
+    // re-check below may already leave the page.
+    if (mounted &&
+        _restorePhase == RestorePhase.ready &&
+        !MediaQuery.disableAnimationsOf(context)) {
+      await Future<void>.delayed(kCapyCelebration);
+    }
     container.invalidate(encryptionSyncProvider);
     if (mounted) {
       context.go(AppRoutes.home);
@@ -746,12 +818,11 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
       title: 'Start fresh?',
       body:
           "Without your recovery key, your old messages can't be opened.\n\n"
-          'Starting fresh makes a new key. New messages work, but every older '
-          'message stays locked for good. Your friends will see that your '
-          'security code changed, and they accept it before your new '
-          'messages open.',
+          'If you start fresh, they stay locked for good. Before you can chat '
+          'again, Chaitanya has to approve it, and each friend has to check '
+          'your new security code with you in person or on a video call.',
       confirmLabel: 'Start fresh',
-      confirmIcon: Icons.warning_amber_rounded,
+      confirmIcon: AppIcons.warning,
       destructive: true,
     );
     if (!ok || !mounted) return;
@@ -763,7 +834,6 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
   Widget build(BuildContext context) {
     final online = ref.watch(isOnlineProvider).valueOrNull ?? true;
     final change = widget.mode == BackupPinMode.change;
-    final prompt = widget.mode == BackupPinMode.historyPrompt;
     final back = switch (_step) {
       _Step.check => _Step.key,
       _Step.key when _isStartingFresh => _Step.entry,
@@ -774,11 +844,30 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
       _ when _kindLoading => const [SizedBox(height: 48)], // a brief check
       _Step.current => _currentForm(online),
       _Step.entry when change => _changeIntro(),
-      _Step.entry when prompt => _promptForm(online),
+      _Step.entry when _isPrompt => _promptForm(online),
       _Step.entry => _restoreForm(online),
       _Step.key => _keyStep(),
       _Step.check => _checkStep(online),
     };
+
+    final form = SafeArea(
+      // The change flow runs up behind its floating row.
+      top: !change,
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(kAuthGutter, 8, kAuthGutter, 24),
+          // D-22: closing the screen never offers the key to a
+          // password manager.
+          child: AutofillGroup(
+            onDisposeAction: AutofillContextAction.cancel,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [const TopRoom(), ...children],
+            ),
+          ),
+        ),
+      ),
+    );
 
     return Stack(
       children: [
@@ -802,28 +891,9 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
             });
           },
           child: Scaffold(
-            appBar: change ? pageAppBar(context, 'Recovery key') : null,
-            body: SafeArea(
-              child: Center(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(
-                    kAuthGutter,
-                    8,
-                    kAuthGutter,
-                    24,
-                  ),
-                  // D-22: closing the screen never offers the key to a
-                  // password manager.
-                  child: AutofillGroup(
-                    onDisposeAction: AutofillContextAction.cancel,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: children,
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            body: change
+                ? FloatingPage(title: 'Recovery key', child: form)
+                : form,
           ),
         ),
         // The restore view is a second root Scaffold, so a toast shows in
@@ -833,8 +903,11 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
             enabled: false,
             child: _RestoreOverlay(
               key: ValueKey(_savingBackup),
-              isRestore: widget.mode == BackupPinMode.restore && !_savingBackup,
+              isRestore: (widget.mode == BackupPinMode.restore ||
+                      widget.mode == BackupPinMode.unlockHistory) &&
+                  !_savingBackup,
               phase: _restorePhase,
+              backupOpened: _backupOpened,
               startedAt: _restoreStartedAt,
               convIndex: _convIndex,
               convTotal: _convTotal,
@@ -858,7 +931,7 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
   List<Widget> _header(
     String title,
     String body, {
-    IconData icon = Icons.key_rounded,
+    IconData icon = AppIcons.key,
   }) {
     final change = widget.mode == BackupPinMode.change;
     final align = change ? TextAlign.start : TextAlign.center;
@@ -941,23 +1014,31 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
       );
 
   /// Signal P3 prompt (§10): once after the update, and from the banner.
-  List<Widget> _promptForm(bool online) => [
-    ..._header(kHistoryPromptTitle, kHistoryPromptBody,
-        icon: Icons.history_rounded),
-    _keyField(label: 'Recovery key', onDone: _turnOnHistory),
-    if (_cardError != null) _ErrorCard(_cardError!),
-    const SizedBox(height: 16),
-    _primary(
-      'Turn on',
-      _restoreInput.text.trim().isEmpty ? null : _turnOnHistory,
-      needsNetwork: true,
-      online: online,
-    ),
-    if (!online) const OfflineActionHint(),
-    const SizedBox(height: 8),
-    if (!widget.required) _textAction(kHistoryPromptLater, _later),
-    _textAction(kNoRecoveryKeyAction, _noKey),
-  ];
+  /// Unlock mode is the same form with its own words.
+  List<Widget> _promptForm(bool online) {
+    final unlock = widget.mode == BackupPinMode.unlockHistory;
+    final go = unlock ? _unlockHistory : _turnOnHistory;
+    return [
+      ..._header(
+        unlock ? kUnlockHistoryTitle : kHistoryPromptTitle,
+        unlock ? kUnlockHistoryBody : kHistoryPromptBody,
+        icon: unlock ? AppIcons.key : AppIcons.historyBackup,
+      ),
+      _keyField(label: 'Recovery key', onDone: go),
+      if (_cardError != null) _ErrorCard(_cardError!),
+      const SizedBox(height: 16),
+      _primary(
+        unlock ? 'Restore' : 'Turn on',
+        _restoreInput.text.trim().isEmpty ? null : go,
+        needsNetwork: true,
+        online: online,
+      ),
+      if (!online) const OfflineActionHint(),
+      const SizedBox(height: 8),
+      if (!widget.required) _textAction(kHistoryPromptLater, _later),
+      _textAction(kNoRecoveryKeyAction, _noKey),
+    ];
+  }
 
   /// Signal P3 change mode, `v2:` accounts (§7 step 1).
   List<Widget> _currentForm(bool online) => [
@@ -985,7 +1066,7 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
       'Restore your messages',
       'Enter the recovery key you saved. If you set a 6-digit PIN '
           'before, enter that instead.',
-      icon: Icons.lock_outline,
+      icon: AppIcons.lock,
     ),
     AuthTextField(
       controller: _restoreInput,
@@ -1032,14 +1113,13 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
         : 'Save your recovery key';
     final body = _upgrading
         ? "You're in. Your backup still uses a 6-digit PIN, which is easy to "
-              'crack. Save this recovery key to replace it.'
+              'guess. Save this recovery key to replace it.'
         : _isStartingFresh
-        ? 'This makes a new key for your messages. Save this recovery key '
-              'to protect it.'
-        : 'Your messages are locked with a key that lives on this phone. '
-              'This recovery key unlocks a copy of it on our server, so you '
-              'can get your messages back after a reinstall. Nobody else has '
-              'it, and nobody can reset it.';
+        ? "You'll need this recovery key to open your messages on a new "
+              'phone.'
+        : 'Your messages are locked so only you can read them. This recovery '
+              'key opens them again after a reinstall or on a new phone. '
+              'Nobody else has it, and nobody can make you a new copy.';
     final t = context.t;
     return [
       if (widget.isOptionalSetup && widget.mode == BackupPinMode.setup) ...[
@@ -1062,7 +1142,7 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
         child: const Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.copy_rounded, size: 18),
+            Icon(AppIcons.copy, size: 18),
             SizedBox(width: 8),
             Flexible(child: Text('Copy')),
           ],
@@ -1072,7 +1152,7 @@ class _BackupPinScreenState extends ConsumerState<BackupPinScreen> {
       Text(
         "Save it in your password manager or write it down. Don't keep it "
         'only on this phone.',
-        style: TextStyle(fontSize: 13, height: 18 / 13, color: t.inkSoft),
+        style: TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft),
       ),
       const SizedBox(height: 14),
       _primary("I've saved it", _toCheck),
@@ -1165,8 +1245,8 @@ class _KeyBlock extends StatelessWidget {
                 softWrap: false,
                 style: TextStyle(
                   fontFamily: 'monospace',
-                  fontSize: 20,
-                  height: 26 / 20,
+                  fontSize: AppType.title3,
+                  height: 26 / AppType.title3,
                   fontWeight: FontWeight.w600,
                   letterSpacing: 1.1,
                   color: t.ink,
@@ -1212,6 +1292,7 @@ class _RestoreOverlay extends StatefulWidget {
     super.key,
     required this.isRestore,
     required this.phase,
+    this.backupOpened = 0,
     required this.startedAt,
     required this.convIndex,
     required this.convTotal,
@@ -1225,6 +1306,9 @@ class _RestoreOverlay extends StatefulWidget {
   /// upgrade, Start Fresh) gets the saving card below.
   final bool isRestore;
   final RestorePhase phase;
+
+  /// 0–1: the first stretch of the bar.
+  final double backupOpened;
   final DateTime? startedAt;
   final int convIndex;
   final int convTotal;
@@ -1239,29 +1323,14 @@ class _RestoreOverlay extends StatefulWidget {
   State<_RestoreOverlay> createState() => _RestoreOverlayState();
 }
 
-/// K1b (mascot spec §I): a big capybara guards the key in the centre while it
-/// is checked, tosses it happily once accepted, then docks at the top beside
-/// its vault and files envelopes during the download.
+/// The capybara reads while something comes in, rests while the phone is
+/// offline, and celebrates at the end.
 @visibleForTesting
-(CapyPose, CapyMood) restoreCapy(
-  RestorePhase phase, {
-  required bool docked,
-}) {
-  if (!docked) {
-    return (
-      CapyPose.guard,
-      _checkingKey(phase) ? CapyMood.focused : CapyMood.happy,
-    );
-  }
-  return (
-    CapyPose.vault,
-    switch (phase) {
-      RestorePhase.ready => CapyMood.happy,
-      RestorePhase.waitingForNetwork => CapyMood.sleepy, // R1
-      _ => CapyMood.active,
-    },
-  );
-}
+CapyAct restoreAct(RestorePhase phase) => switch (phase) {
+  RestorePhase.ready => CapyAct.celebrate,
+  RestorePhase.waitingForNetwork => CapyAct.rest,
+  _ => CapyAct.read,
+};
 
 /// R1: the restore card's line while offline.
 @visibleForTesting
@@ -1272,7 +1341,7 @@ String offlineRestoreLine(int chatsLeft) =>
 bool _checkingKey(RestorePhase p) =>
     p == RestorePhase.idle || p == RestorePhase.deriving;
 
-/// K1b box sizes: centre stage, docked (decisions 1, 2).
+/// The capybara's size in the centre, while the key is checked, and at the top.
 const double _kCapyCentre = 200;
 const double _kCapyDocked = 120;
 
@@ -1287,14 +1356,8 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
   int _announcedStep = -1;
   String _announced = '';
 
-  /// K1b: tossKey count, docked at the top, envelope count (§I1, §I3).
-  int _tosses = 0;
+  /// The key is accepted: the capybara goes up and the progress comes in.
   late bool _docked = !_checkingKey(widget.phase);
-  Timer? _dockTimer;
-  int _envelopes = 0;
-  Timer? _envelopeTimer;
-  (int, int)? _lastProgress;
-  bool _reduceMotion = false;
 
   @override
   void initState() {
@@ -1312,11 +1375,7 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_isRestore) {
-      _reduceMotion = MediaQuery.disableAnimationsOf(context);
-      _syncEnvelopes();
-      return;
-    }
+    if (_isRestore) return;
     // G5: reduced motion parks the saving card's pulse at full strength.
     if (MediaQuery.disableAnimationsOf(context)) {
       _pulseCtrl.value = 1;
@@ -1328,49 +1387,11 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
   @override
   void didUpdateWidget(_RestoreOverlay old) {
     super.didUpdateWidget(old);
-    if (!_isRestore) return;
-    // Key accepted: the phase leaves deriving. Toss once, dock 1.0 s later
-    // (§I1, decision 6). Nothing waits on either (Q2).
-    if (!_docked &&
-        _tosses == 0 &&
-        _checkingKey(old.phase) &&
-        !_checkingKey(widget.phase)) {
-      _tosses = 1;
-      _dockTimer = Timer(const Duration(milliseconds: 1000), () { // motion-allow: mascot toss before the dock
-        if (!mounted) return;
-        setState(() => _docked = true);
-        _syncEnvelopes();
-      });
-    }
-    _syncEnvelopes();
-  }
-
-  /// I3: while docked and downloading (motion on), one envelope per 1.6 s
-  /// tick, and only if the counts moved since the last tick.
-  void _syncEnvelopes() {
-    final filing = _docked &&
-        !_reduceMotion &&
-        (widget.phase == RestorePhase.downloadingMsgs ||
-            widget.phase == RestorePhase.decrypting);
-    if (!filing) {
-      _envelopeTimer?.cancel();
-      _envelopeTimer = null;
-      return;
-    }
-    if (_envelopeTimer != null) return;
-    _lastProgress = (widget.convIndex, widget.msgCurrent);
-    _envelopeTimer = Timer.periodic(const Duration(milliseconds: 1600), (_) { // motion-allow: mascot envelope tick
-      final now = (widget.convIndex, widget.msgCurrent);
-      if (now == _lastProgress) return;
-      _lastProgress = now;
-      setState(() => _envelopes++);
-    });
+    if (!_checkingKey(widget.phase)) _docked = true;
   }
 
   @override
   void dispose() {
-    _dockTimer?.cancel();
-    _envelopeTimer?.cancel();
     _stopwatch.stop();
     _ticker?.cancel();
     _pulseCtrl.dispose();
@@ -1392,28 +1413,35 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
   IconData _iconFor(RestorePhase phase) {
     switch (phase) {
       case RestorePhase.deriving:
-        return Icons.key_outlined;
+        return AppIcons.key;
+      case RestorePhase.openingBackup:
+        return AppIcons.archive;
       case RestorePhase.finalisingKey:
-        return Icons.lock_open_outlined;
+        return AppIcons.unlocked;
       case RestorePhase.fetchingConvs:
-        return Icons.chat_bubble_outline;
+        return AppIcons.chat;
       case RestorePhase.downloadingMsgs:
-        return Icons.cloud_download_outlined;
+        return AppIcons.restore;
       case RestorePhase.decrypting:
-        return Icons.lock_reset_outlined;
+        return AppIcons.key;
       case RestorePhase.waitingForNetwork:
-        return Icons.wifi_off_outlined;
+        return AppIcons.noInternet;
       case RestorePhase.ready:
-        return Icons.check_circle_outline;
+        return AppIcons.checkCircle;
       case RestorePhase.idle:
-        return Icons.hourglass_empty;
+        return AppIcons.duration;
     }
   }
 
-  /// Chats fraction once a total is known (the bar follows chats, S13).
-  double? get _fraction => widget.convTotal > 0
-      ? (widget.convIndex / widget.convTotal).clamp(0.0, 1.0)
-      : null;
+  /// The history backup fills the first fifth of the bar, then the chats fill
+  /// the rest (S13), so it never moves back. With no backup the chats have
+  /// the whole bar. Null = nothing to count yet.
+  double? get _fraction {
+    final start = .2 * widget.backupOpened;
+    if (widget.convTotal == 0) return start > 0 ? start : null;
+    final chats = (widget.convIndex / widget.convTotal).clamp(0.0, 1.0);
+    return start + (1 - start) * chats;
+  }
 
   String _countLine() {
     final n = NumberFormat.decimalPattern('en');
@@ -1451,31 +1479,14 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
       _announcedStep = step;
       _announced = count;
     }
-    final small = TextStyle(fontSize: 13, height: 18 / 13, color: t.inkSoft);
+    final small = TextStyle(fontSize: AppType.footnote, height: 18 / AppType.footnote, color: t.inkSoft);
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    final (capyPose, capyMood) = restoreCapy(widget.phase, docked: _docked);
-    final titleStyle = TextStyle(
-      fontSize: 16,
-      height: 22 / 16,
-      fontWeight: FontWeight.w600,
-      color: t.ink,
-    );
     final scaler = MediaQuery.textScalerOf(context);
 
-    // K1b check stage (§I1, decision 7): the capybara and today's two lines.
-    final checkStage = Column(
-      children: [
-        Semantics(
-          header: true,
-          child: Text(
-            'Unlocking your chats',
-            textAlign: TextAlign.center,
-            style: titleStyle,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(phase.message, textAlign: TextAlign.center, style: small),
-      ],
+    final checkStage = Text(
+      phase.message,
+      textAlign: TextAlign.center,
+      style: small,
     );
     final progress = Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1490,42 +1501,21 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Semantics(
-                      header: true,
-                      child: Row(
-                        children: [
-                          if (ready) ...[
-                            Icon(Icons.check_circle, size: 18, color: t.success),
-                            const SizedBox(width: 6),
-                          ],
-                          Expanded(
-                            child: Text(
-                              ready
-                                  ? 'Your chats are ready'
-                                  : 'Unlocking your chats',
-                              style: TextStyle(
-                                fontSize: 16,
-                                height: 22 / 16,
-                                fontWeight: FontWeight.w600,
-                                color: t.ink,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (!ready) ...[
-                      const SizedBox(height: 4),
-                      Semantics(
+                    // Ready hides the words but keeps their room, so the
+                    // switches below don't jump while the capybara celebrates.
+                    Opacity(
+                      opacity: ready ? 0 : 1,
+                      child: Semantics(
                         liveRegion: offline,
                         child: Text(
                           offline
                               ? offlineRestoreLine(widget.chatsLeft)
-                              : phase.message,
+                              : (ready ? RestorePhase.decrypting : phase)
+                                  .message,
                           style: small,
                         ),
                       ),
-                    ],
+                    ),
                     const SizedBox(height: 12),
                     // J6: no total yet = "In progress". A progress bar's own
                     // semantics value must be numeric, so the parked 30%
@@ -1578,10 +1568,15 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
                           child: const Text('Finish later'),
                         ),
                       ),
-                    ] else if (!ready) ...[
+                    ] else ...[
                       const SizedBox(height: 8),
-                      Text('Keep the app open. This takes a minute or two.',
-                          style: small),
+                      Opacity(
+                        opacity: ready ? 0 : 1,
+                        child: Text(
+                          'Keep the app open. This takes a minute or two.',
+                          style: small,
+                        ),
+                      ),
                     ],
                   ],
                 ),
@@ -1600,14 +1595,14 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
       body: SafeArea(
         child: LayoutBuilder(
           builder: (context, box) {
-            // I1.1: the centre is a space above the capybara, not an Align,
+            // The centre is a space above the capybara, not an Align,
             // so the card can appear while the capybara slides up.
             final centreGap = ((box.maxHeight -
                         44 -
+                        (scaler.scale(22) + 16 + CapySpeech.tail) -
+                        12 -
                         _kCapyCentre -
                         12 -
-                        scaler.scale(22) -
-                        4 -
                         scaler.scale(18)) /
                     2)
                 .clamp(0.0, double.infinity);
@@ -1625,14 +1620,22 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
                   children: [
                     SizedBox(height: centreGap * (1 - k)),
                     Center(
+                      child: Semantics(
+                        header: true,
+                        child: CapySpeech(
+                          ready ? 'Your chats are ready' : 'Unlocking your chats',
+                          leading: ready
+                              ? Icon(AppIcons.checkCircleOn, size: 18, color: t.success)
+                              : null,
+                        ),
+                      ),
+                    ),
+                    // The hop goes up into this room.
+                    const SizedBox(height: 12),
+                    Center(
                       child: Capy(
-                        view: CapyView.front,
+                        restoreAct(widget.phase),
                         size: _kCapyCentre + (_kCapyDocked - _kCapyCentre) * k,
-                        animated: true,
-                        pose: capyPose,
-                        mood: capyMood,
-                        tosses: _tosses,
-                        envelopes: _envelopes,
                       ),
                     ),
                     const SizedBox(height: 12),
@@ -1720,8 +1723,8 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                       color: WarmPopTokens.surface,
-                      fontSize: 16,
-                      height: 22 / 16,
+                      fontSize: AppType.body,
+                      height: 22 / AppType.body,
                       fontWeight: FontWeight.w600,
                       decoration: TextDecoration.none,
                     ),
@@ -1742,8 +1745,8 @@ class _RestoreOverlayState extends State<_RestoreOverlay>
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     color: WarmPopTokens.inkSoftDark,
-                    fontSize: 13,
-                    height: 18 / 13,
+                    fontSize: AppType.footnote,
+                    height: 18 / AppType.footnote,
                     decoration: TextDecoration.none,
                   ),
                 ),

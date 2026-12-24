@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../domain/entities/conversation.dart';
@@ -13,5 +14,9 @@ import '../../../infrastructure/repositories/message_repository_impl.dart';
 final conversationsProvider = StreamProvider.autoDispose<List<Conversation>>(
     (ref) {
   ref.keepAlive();
-  return ref.watch(messageRepositoryProvider).watchConversations();
+  // Any write to the table sends every row again; an unchanged list is dropped.
+  return ref
+      .watch(messageRepositoryProvider)
+      .watchConversations()
+      .distinct(listEquals);
 });

@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import '../../../core/theme/app_icons.dart';
+import '../../../core/theme/app_type.dart';
 import '../voice_body.dart';
 
 import '../../../core/constants/app_strings.dart';
@@ -11,6 +13,9 @@ import '../providers/chat_provider.dart';
 import '../providers/album_provider.dart';
 import '../chat_run_grouping.dart' show albumLabel;
 import '../../../core/theme/tokens.dart';
+import 'chat_look_scope.dart';
+import 'expiry_badge.dart' show ChatBubbleGeometry;
+import 'kind_label.dart';
 import 'message_body_text.dart';
 import '../providers/message_body_provider.dart';
 import '../../stickers/sticker_widgets.dart';
@@ -47,7 +52,7 @@ class ReplyQuote extends ConsumerWidget {
   const ReplyQuote({
     super.key,
     this.preview,
-    required this.senderName,
+    this.senderName,
     this.isMine = false,
     this.compact = false,
     this.messageType = 'text',
@@ -60,7 +65,8 @@ class ReplyQuote extends ConsumerWidget {
 
   /// Optional EXPLICIT label (input bar only — in-memory source).
   final String? preview;
-  final String senderName;
+  /// Who wrote the quoted message. Null = looked up from the message itself.
+  final String? senderName;
   final bool isMine;
   final bool compact;
   final String messageType;
@@ -88,7 +94,7 @@ class ReplyQuote extends ConsumerWidget {
       'video' => kMediaRowVideoLabel,
       'voice' => body?.startsWith('🎤') == true
           ? voiceBodyText(body)
-          : kPreviewVoiceLabel,
+          : kMediaRowVoiceLabel,
       'document' => body?.isNotEmpty == true ? body : kMediaRowDocumentLabel,
       'sticker' => 'Sticker',
       _ =>
@@ -127,14 +133,6 @@ class ReplyQuote extends ConsumerWidget {
     return 'text';
   }
 
-  static IconData? _iconFor(String type) => switch (type) {
-    'image' => Icons.camera_alt_outlined,
-    'video' => Icons.videocam_outlined,
-    'voice' => Icons.mic_none,
-    'document' => Icons.description_outlined,
-    _ => null,
-  };
-
   /// Strips a leading media emoji ('🎤 ', '📷 ', …) from a preview string.
   static String _stripEmoji(String s) =>
       s.replaceFirst(RegExp(r'^(🎤|📷|🎥|📄)\s*'), '').trim();
@@ -145,7 +143,7 @@ class ReplyQuote extends ConsumerWidget {
     text,
     maxLines: 1,
     overflow: TextOverflow.ellipsis,
-    style: TextStyle(fontSize: 12, color: color),
+    style: TextStyle(fontSize: AppType.caption1, color: color),
   );
 
   @override
@@ -160,6 +158,7 @@ class ReplyQuote extends ConsumerWidget {
     }
     // Q1: a parent deleted for everyone reads like a missing one: "Message
     // not available", no icon, no thumbnail, nothing decrypted.
+    final parentSender = original?.senderId;
     final parentDeleted = original?.isDeletedForEveryone == true;
     if (parentDeleted) original = null;
     final String resolvedType =
@@ -254,12 +253,12 @@ class ReplyQuote extends ConsumerWidget {
                   decryptState: original?.decryptState ?? decryptState,
                   ciphertextLength:
                       original?.encryptedBody.length ?? ciphertextLength,
-                  style: TextStyle(fontSize: 12, color: previewColor),
+                  style: TextStyle(fontSize: AppType.caption1, color: previewColor),
                 );
       }
     }
 
-    final icon = _iconFor(resolvedType);
+    final icon = resolvedType == 'sticker' ? null : kindIcon(resolvedType);
 
     // Thumbnail on the right for photo/video replies (needs the original row
     // — its server id — and the conversation id for the decryption key).
@@ -281,90 +280,110 @@ class ReplyQuote extends ConsumerWidget {
           )
         : null;
 
+    // Blank while it loads, no line at all when nobody can tell.
+    final String? name;
+    if (senderName != null) {
+      name = senderName;
+    } else if (parentSender == null) {
+      name = originalAsync?.hasValue == true ? null : '';
+    } else {
+      final me = ref.watch(currentUserIdProvider);
+      final known = ref.watch(userNameProvider(parentSender));
+      name = me.valueOrNull == parentSender
+          ? 'You'
+          : known.isLoading || me.isLoading
+          ? ''
+          : known.valueOrNull ?? 'Unknown';
+    }
+
     final textColumn = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          senderName,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: nameColor,
+        if (name != null) ...[
+          Text(
+            name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: AppType.caption1,
+              fontWeight: FontWeight.w600,
+              color: nameColor,
+            ),
           ),
-        ),
-        const SizedBox(height: 2),
+          const SizedBox(height: 2),
+        ],
         previewLine,
       ],
     );
 
+    // Where the chat hides its messages: a bar per line, no picture. The ✕
+    // stays.
+    Widget hide(Widget child) => HiddenContent(as: HiddenAs.bars, child: child);
+
+    // Composer: 8 dp inside a card with 32 dp corners, so 24 here (C24), with
+    // the message field's 16 before the text. In the chat: the bubble's 12.
     Widget quote = Container(
-      margin: EdgeInsets.only(bottom: compact ? 0 : 6),
+      constraints: BoxConstraints(minHeight: compact ? 48 : 0),
+      margin: EdgeInsets.only(bottom: compact ? 0 : ChatBubbleGeometry.runGap),
+      padding: compact
+          ? EdgeInsets.only(left: 16, right: onCancel == null ? 16 : 0)
+          : const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(WarmPopTokens.radiusSm),
+        borderRadius: BorderRadius.circular(
+          compact ? WarmPopTokens.radiusXl : WarmPopTokens.radiusSm,
+        ),
+      ),
+      // On top, so the 48 dp ✕ ends exactly at the card's edge.
+      foregroundDecoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(
+          compact ? WarmPopTokens.radiusXl : WarmPopTokens.radiusSm,
+        ),
         border: Border.all(color: context.t.line),
       ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(WarmPopTokens.radiusSm - 1),
-        child: Stack(
-          clipBehavior: Clip.hardEdge,
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              child: Row(
-                mainAxisSize: compact ? MainAxisSize.max : MainAxisSize.min,
-                children: [
-                  if (icon != null) ...[
-                    Icon(icon, size: 16, color: iconColor),
-                    const SizedBox(width: 6),
-                  ],
-                  // Compact (input bar): stretch full width so the cancel
-                  // button sits at the right edge. Bubble quote: size to content.
-                  if (compact)
-                    Expanded(child: textColumn)
-                  else
-                    Flexible(child: textColumn),
-                  if (stickerThumbnail != null) ...[
-                    const SizedBox(width: 8),
-                    stickerThumbnail,
-                  ],
-                  if (showThumb) ...[
-                    const SizedBox(width: 8),
-                    _QuoteThumb(
-                      conversationId: conversationId!,
-                      serverId: thumbServerId,
-                      isVideo: thumbIsVideo,
-                      iconColor: iconColor,
-                    ),
-                  ],
-                  if (onCancel != null)
-                    IconButton(
-                      tooltip: 'Cancel reply',
-                      icon: Icon(Icons.close, size: 18, color: previewColor),
-                      onPressed: onCancel,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(
-                        minWidth: 48,
-                        minHeight: 48,
-                      ),
-                    ),
-                ],
+      child: Row(
+        mainAxisSize: compact ? MainAxisSize.max : MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            hide(Icon(icon, size: 16, color: iconColor)),
+            const SizedBox(width: 6),
+          ],
+          // Compact (input bar): stretch full width so the cancel
+          // button sits at the right edge. Bubble quote: size to content.
+          if (compact)
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: hide(textColumn),
               ),
-            ),
-            Positioned.fill(
-              left: 0,
-              right: null,
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: ColoredBox(
-                  color: context.t.accent,
-                  child: const SizedBox(width: 3),
-                ),
+            )
+          else
+            Flexible(child: hide(textColumn)),
+          if (stickerThumbnail != null) ...[
+            const SizedBox(width: 8),
+            hide(stickerThumbnail),
+          ],
+          if (showThumb) ...[
+            const SizedBox(width: 8),
+            hide(
+              _QuoteThumb(
+                conversationId: conversationId!,
+                serverId: thumbServerId,
+                isVideo: thumbIsVideo,
+                iconColor: iconColor,
               ),
             ),
           ],
-        ),
+          if (onCancel != null)
+            IconButton(
+              tooltip: 'Cancel reply',
+              icon: Icon(AppIcons.close, size: 18, color: previewColor),
+              onPressed: onCancel,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            ),
+        ],
       ),
     );
 
@@ -407,7 +426,7 @@ class _QuoteThumb extends ConsumerWidget {
       height: 36,
       color: context.t.ink.withValues(alpha: 0.15),
       child: Icon(
-        isVideo ? Icons.videocam_outlined : Icons.image_outlined,
+        isVideo ? AppIcons.video : AppIcons.photo,
         size: 18,
         color: iconColor,
       ),

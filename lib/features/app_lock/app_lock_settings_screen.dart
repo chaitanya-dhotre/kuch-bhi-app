@@ -5,6 +5,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/router/app_router.dart';
+import '../../core/theme/app_icons.dart';
+import '../../core/theme/app_type.dart';
+import '../../core/theme/page_motion.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/utils/recovery_key.dart';
 import '../../core/widgets/app_button.dart';
@@ -12,7 +15,7 @@ import '../../core/widgets/app_dialog.dart';
 import '../../core/widgets/app_field.dart';
 import '../../core/widgets/app_logo_tile.dart';
 import '../../core/widgets/app_toast.dart';
-import '../../core/widgets/page_app_bar.dart';
+import '../../core/widgets/floating.dart';
 import '../../core/widgets/section_header.dart';
 import '../../core/widgets/settings_tile.dart';
 import '../../core/widgets/status_banner.dart';
@@ -20,7 +23,7 @@ import '../../data/local/secure_storage/secure_storage_service.dart';
 import '../../services/encryption_service.dart';
 import '../../infrastructure/offline/connectivity_signal.dart';
 import '../auth/widgets/auth_ui.dart';
-import '../settings/widgets/theme_mode_group.dart';
+import '../../core/widgets/check_disc.dart';
 import 'app_lock_controller.dart';
 import 'app_lock_platform.dart';
 import 'create_pin_screen.dart';
@@ -152,7 +155,7 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
         case RestoreResult.restoredLegacy:
           _recoveryInput.clear();
           await Navigator.of(context).push<void>(
-            MaterialPageRoute(
+            KbPageRoute(
               builder: (_) => CreatePinScreen(
                 changeOnly: true,
                 successMessage: 'New PIN set.',
@@ -201,13 +204,13 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
   Future<void> _turnOn() async {
     await Navigator.of(
       context,
-    ).push<void>(MaterialPageRoute(builder: (_) => const CreatePinScreen()));
+    ).push<void>(KbPageRoute(builder: (_) => const CreatePinScreen()));
     if (mounted) setState(() {});
   }
 
   Future<void> _changePin() async {
     await Navigator.of(context).push<void>(
-      MaterialPageRoute(
+      KbPageRoute(
         builder: (_) => const CreatePinScreen(changeOnly: true),
       ),
     );
@@ -270,50 +273,39 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
     final state = ref.watch(appLockProvider);
     return Scaffold(
       backgroundColor: context.t.bg,
-      appBar: pageAppBar(context, 'App lock'),
-      body: !_authorized && state.enabled
-          ? (_forgot ? _forgotGate() : _pinGate(state))
-          : _settingsBody(state),
+      body: FloatingPage(
+        title: 'App lock',
+        child: !_authorized && state.enabled
+            ? (_forgot ? _forgotGate() : _pinGate(state))
+            : _settingsBody(state),
+      ),
     );
   }
 
   Widget _pinGate(AppLockState state) {
-    return SafeArea(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(24, 24, 24, 24),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 360),
-            child: Column(
-              children: [
-                const AppLogoTile(size: 64),
-                const SizedBox(height: 20),
-                PinPad(
-                  title: 'Enter your PIN',
-                  message: ref.read(appLockProvider.notifier).isWaiting()
-                      ? ref.read(appLockProvider.notifier).messageFor()
-                      : _pinMessage,
-                  enabled: !ref.read(appLockProvider.notifier).isWaiting(),
-                  showFingerprint: _bioEnrolled && state.config?.bio == true,
-                  onFingerprint: () => ref
-                      .read(appLockProvider.notifier)
-                      .authenticateWithBiometrics()
-                      .then((ok) {
-                        if (ok && mounted) setState(() => _authorized = true);
-                      }),
-                  onCompleted: (pin) async {
-                    await _unlockPage(pin);
-                    return _authorized;
-                  },
-                ),
-                AppButton(
-                  variant: AppButtonVariant.text,
-                  onPressed: _openForgot,
-                  child: const Text('Forgot PIN?'),
-                ),
-              ],
-            ),
-          ),
+    return PinPage(
+      child: PinPad(
+        leading: const AppLogoTile(size: 64),
+        title: 'Enter your PIN',
+        message: ref.read(appLockProvider.notifier).isWaiting()
+            ? ref.read(appLockProvider.notifier).messageFor()
+            : _pinMessage,
+        enabled: !ref.read(appLockProvider.notifier).isWaiting(),
+        showFingerprint: _bioEnrolled && state.config?.bio == true,
+        onFingerprint: () => ref
+            .read(appLockProvider.notifier)
+            .authenticateWithBiometrics()
+            .then((ok) {
+              if (ok && mounted) setState(() => _authorized = true);
+            }),
+        onCompleted: (pin) async {
+          await _unlockPage(pin);
+          return _authorized;
+        },
+        footer: AppButton(
+          variant: AppButtonVariant.text,
+          onPressed: _openForgot,
+          child: const Text('Forgot PIN?'),
         ),
       ),
     );
@@ -323,6 +315,7 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
     final online = ref.watch(isOnlineProvider).valueOrNull ?? true;
     final t = context.t;
     return SafeArea(
+      top: false,
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(24, 24, 24, 24),
         child: Center(
@@ -331,14 +324,15 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                const TopRoom(),
                 Semantics(
                   header: true,
                   child: Text(
                     'Reset your PIN',
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      fontSize: 24,
-                      height: 30 / 24,
+                      fontSize: AppType.title1,
+                      height: 34 / AppType.title1,
                       fontWeight: FontWeight.w700,
                       color: t.ink,
                     ),
@@ -349,8 +343,8 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
                   'Enter your recovery key, or the 6-digit backup PIN if you set one before. Your chats and keys stay as they are.',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 15,
-                    height: 22 / 15,
+                    fontSize: AppType.subheadline,
+                    height: 22 / AppType.subheadline,
                     color: t.inkSoft,
                   ),
                 ),
@@ -369,8 +363,8 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
                           tooltip: _obscured ? 'Show key' : 'Hide key',
                           icon: Icon(
                             _obscured
-                                ? Icons.visibility_outlined
-                                : Icons.visibility_off_outlined,
+                                ? AppIcons.show
+                                : AppIcons.hide,
                             color: t.inkSoft,
                           ),
                           onPressed: () =>
@@ -383,13 +377,13 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
                   autocorrect: false,
                   enableSuggestions: false,
                   autofillHints: const [AutofillHints.password],
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 15),
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: AppType.body),
                 ),
                 if (_cardError != null) ...[
                   const SizedBox(height: 12),
                   StatusBanner(
                     message: _cardError!,
-                    leading: Icon(Icons.error_outline, color: t.error),
+                    leading: Icon(AppIcons.error, size: 18, color: t.error),
                   ),
                 ],
                 const SizedBox(height: 16),
@@ -426,12 +420,14 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
     final t = context.t;
     if (!state.enabled || config == null) {
       return SafeArea(
+        top: false,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
           children: [
+            const TopRoom(),
             Text(
               "Ask for a PIN every time Kuch Bhi opens, so someone holding your unlocked phone can't read your chats.",
-              style: TextStyle(fontSize: 15, height: 22 / 15, color: t.ink),
+              style: TextStyle(fontSize: AppType.subheadline, height: 22 / AppType.subheadline, color: t.ink),
             ),
             const SizedBox(height: 20),
             FutureBuilder<BackupKind?>(
@@ -442,7 +438,7 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
                 return StatusBanner(
                   message:
                       "You don't have a recovery key yet. Without one, a forgotten PIN can only be fixed by clearing Kuch Bhi's storage, and your old messages would be lost.",
-                  leading: Icon(Icons.info_outline, color: t.inkSoft),
+                  leading: Icon(AppIcons.info, size: 18, color: t.inkSoft),
                 );
               },
             ),
@@ -468,13 +464,15 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
     }
 
     return SafeArea(
+      top: false,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
         children: [
+          const TopRoom(),
           SettingsGroup(
             children: [
               SettingsTile(
-                icon: Icons.lock_outline,
+                icon: AppIcons.lock,
                 title: 'App lock',
                 trailing: Switch(
                   value: true,
@@ -483,9 +481,9 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
                 onTap: _turnOff,
               ),
               SettingsTile(
-                icon: Icons.pin_outlined,
+                icon: AppIcons.pinCode,
                 title: 'Change PIN',
-                trailing: Icon(Icons.chevron_right, color: t.inkFaint),
+                trailing: Icon(AppIcons.chevronRight, size: 18, color: t.inkFaint),
                 onTap: _changePin,
               ),
             ],
@@ -496,7 +494,7 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
               SettingsGroup(
                 children: [
                   SettingsTile(
-                    icon: Icons.fingerprint,
+                    icon: AppIcons.fingerprint,
                     title: 'Unlock with fingerprint or face',
                     trailing: Switch(
                       value: config.bio,
@@ -512,7 +510,7 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
                 child: SettingsGroup(
                   children: [
                     const SettingsTile(
-                      icon: Icons.fingerprint,
+                      icon: AppIcons.fingerprint,
                       title: 'Unlock with fingerprint or face',
                       subtitle:
                           "Add a fingerprint or face in your phone's settings first.",
@@ -526,7 +524,7 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
             padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
             child: Text(
               'Time away from Kuch Bhi before it asks again.',
-              style: TextStyle(fontSize: 13, color: t.inkSoft),
+              style: TextStyle(fontSize: AppType.footnote, color: t.inkSoft),
             ),
           ),
           SettingsGroup(
@@ -541,7 +539,7 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
                   selected: config.after == option.seconds,
                   inMutuallyExclusiveGroup: true,
                   child: SettingsTile(
-                    icon: Icons.schedule_outlined,
+                    icon: AppIcons.duration,
                     title: option.label,
                     trailing: CheckDisc(
                       selected: config.after == option.seconds,
@@ -555,7 +553,7 @@ class _AppLockSettingsScreenState extends ConsumerState<AppLockSettingsScreen> {
           SettingsGroup(
             children: [
               SettingsTile(
-                icon: Icons.visibility_off_outlined,
+                icon: AppIcons.hide,
                 title: 'Hide names in notifications',
                 subtitle:
                     'Notifications say "New message" instead of who it\'s from.',

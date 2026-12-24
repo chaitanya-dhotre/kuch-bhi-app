@@ -2,48 +2,52 @@
 // for shares from other apps and for Forward. Up to 5 chats, rows with the
 // last message, the picked names above Send. A share's copy into app
 // storage starts only after Send.
+import 'dart:io';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/constants/app_strings.dart';
+import '../../core/theme/app_icons.dart';
+import '../../core/theme/app_type.dart';
+import '../../core/theme/page_motion.dart';
 import '../../core/theme/tokens.dart';
 import '../../core/widgets/app_button.dart';
 import '../../core/widgets/app_toast.dart';
 import '../../core/widgets/busy_spinner.dart';
 import '../../core/widgets/chat_tile.dart';
 import '../../core/widgets/empty_state.dart';
-import '../../core/widgets/page_app_bar.dart';
+import '../../core/widgets/hit_pad.dart';
+import '../../core/widgets/floating.dart';
 import '../../core/widgets/search_field.dart';
 import '../../core/widgets/section_header.dart';
 import '../../domain/entities/conversation.dart';
 import '../../domain/entities/message.dart';
+import '../../infrastructure/media/media_preparer.dart'
+    show freeStorageBytes, kSpareBytes;
 import '../../infrastructure/repositories/message_repository_impl.dart';
+import '../../services/media_upload_service.dart';
 import '../../services/share_in_service.dart';
 import '../auth/providers/auth_provider.dart';
 import '../chat/message_offline_policy.dart' show kUploadTooBig;
 import '../chat/screens/chat_screen.dart' show canSendIn;
-import '../chat/widgets/attach_sheets.dart' show showMediaQualitySheet;
+import '../chat/widgets/attach_sheets.dart'
+    show pickedNotSent, showMediaQualitySheet;
 import '../chat/widgets/message_body_text.dart' show ConversationPreviewText;
 import '../home/providers/conversations_provider.dart';
+import '../mascot/capy.dart';
 import 'send_to.dart';
 import 'share_payload.dart';
 
-/// G1: reduced motion pushes with no animation. Pops with a [SendToResult],
-/// or null when nothing was sent (the share is dropped).
+/// Pops with a [SendToResult], or null when nothing was sent (the share is
+/// dropped).
 Route<SendToResult> sendToRoute(
   BuildContext context, {
   List<Message>? forward,
-}) {
-  Widget page() => ShareTargetScreen(forward: forward);
-  return MediaQuery.disableAnimationsOf(context)
-      ? PageRouteBuilder<SendToResult>(
-          transitionDuration: Duration.zero,
-          reverseTransitionDuration: Duration.zero,
-          pageBuilder: (_, _, _) => page(),
-        )
-      : MaterialPageRoute<SendToResult>(builder: (_) => page());
-}
+}) => KbPageRoute(builder: (_) => ShareTargetScreen(forward: forward));
 
 /// The share-in picker (12.1).
 Route<SendToResult> shareTargetRoute(BuildContext context) =>
@@ -210,8 +214,18 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
     final share = ref.read(pendingShareProvider);
     if (share == null) return;
     final chats = List.of(_picked);
-    final ready = await _copyShare(share, chats.first);
-    if (ready == null || !mounted) return;
+    final copied = await _copyShare(share, chats.first);
+    if (copied == null || !mounted) return;
+    final (ready, leftOut) = copied;
+    final visual = [
+      for (final f in ready.files)
+        if (f.kind != SharedKind.document) f,
+    ];
+    // Behind the quality sheet nobody would see the toast: the sheet says it.
+    final asksQuality = chats.length > 1 && visual.isNotEmpty;
+    if (leftOut != null && !asksQuality) {
+      showToast(context, leftOut, error: true);
+    }
 
     if (chats.length == 1) {
       ref.read(chatShareProvider(chats.single.id).notifier).state = ready;
@@ -221,16 +235,20 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
     }
 
     // Two or more chats: one quality choice, then each chat's outbox.
-    final visual = ready.files.where((f) => f.kind != SharedKind.document);
     var quality = 'normal';
-    if (visual.isNotEmpty) {
-      setState(() => _progress = null);
+    if (asksQuality) {
       final hasPhoto = visual.any((f) => f.kind == SharedKind.photo);
       final hasVideo = visual.any((f) => f.kind == SharedKind.video);
+      final longest = await _longestVideo(visual);
+      if (!mounted) return;
+      setState(() => _progress = null);
       final picked = await showMediaQualitySheet(
         context,
         isVideo: !hasPhoto,
         mixed: hasPhoto && hasVideo,
+        longest: longest,
+        several: visual.length > 1,
+        note: leftOut,
       );
       if (picked == null || !mounted) {
         await clearSharedFiles();
@@ -245,26 +263,53 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
         ready,
         chats,
         quality: quality,
-        onPrepare: (i, n) {
-          if (mounted) {
-            setState(
-              () => _progress = n == 1 ? 'Preparing…' : 'Preparing ${i + 1} of $n',
-            );
-          }
-        },
       );
       ref.read(pendingShareProvider.notifier).state = null;
       if (mounted) Navigator.of(context).pop(result);
     } on NothingToSend {
       if (mounted) showToast(context, kShareUnreadable, error: true);
+    } catch (e) {
+      debugPrint('[Share] not sent: ${e.runtimeType}');
+      final only = visual.length == 1 ? visual.single.kind : null;
+      if (mounted) {
+        showToast(
+          context,
+          pickedNotSent(e, switch (only) {
+            SharedKind.video => 'video',
+            SharedKind.photo => 'photo',
+            _ => null,
+          }),
+          error: true,
+        );
+      }
     } finally {
       await clearSharedFiles();
     }
   }
 
-  /// Copies the share's items into app storage. Null = stopped (closed,
-  /// replaced) or nothing usable; the picker stays in the second case (D8).
-  Future<ReadyShare?> _copyShare(
+  /// Seconds of the longest video in [files]; 0 when none can be read.
+  Future<int> _longestVideo(
+    List<({String path, SharedKind kind, String mime})> files,
+  ) async {
+    var longest = 0;
+    for (final f in files) {
+      if (f.kind != SharedKind.video) continue;
+      try {
+        final info = await ref
+            .read(mediaUploadServiceProvider)
+            .videoInfo(File(f.path));
+        longest = math.max(longest, info.seconds);
+      } catch (e) {
+        debugPrint('[Share] video not read: ${e.runtimeType}');
+      }
+    }
+    return longest;
+  }
+
+  /// Copies the share's items into app storage; the text says what was left
+  /// out. Null = stopped (closed, replaced) or nothing usable; the picker
+  /// stays in the second case (D8).
+  Future<(ReadyShare, String?)?> _copyShare(
     ShareInPayload share,
     Conversation first,
   ) async {
@@ -272,6 +317,7 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
     final files = <({String path, SharedKind kind, String mime})>[];
     var tooBig = plan.tooBig;
     var unreadable = 0;
+    var missing = 0; // bytes this phone is short of, for a video's copy
     for (var i = 0; i < plan.items.length; i++) {
       // Closed (back / ✕): the service deletes the copies. Replaced (B6): we do.
       if (!mounted) return null;
@@ -286,11 +332,22 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
             : 'Opening ${i + 1} of ${plan.items.length}',
       );
       final item = plan.items[i];
+      var maxBytes = shareMaxBytes;
+      final video = item.kind == SharedKind.video;
+      if (video) {
+        // It gets smaller later, so only this phone's space is a limit.
+        final free = await freeStorageBytes();
+        maxBytes = free == null ? 1 << 40 : math.max(0, free - kSpareBytes);
+        if (item.size > maxBytes) {
+          missing = math.max(missing, item.size - maxBytes);
+          continue;
+        }
+      }
       try {
         final copied = await shareChannel.invokeMethod<String>('copyShared', {
           'uri': item.uri,
           'name': item.name,
-          'maxBytes': shareMaxBytes,
+          'maxBytes': maxBytes,
         });
         if (copied == null) {
           unreadable++;
@@ -298,7 +355,13 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
           files.add((path: copied, kind: item.kind, mime: item.mime));
         }
       } on PlatformException catch (e) {
-        e.code == 'too_big' ? tooBig++ : unreadable++;
+        if (e.code != 'too_big') {
+          unreadable++;
+        } else if (video) {
+          missing = math.max(missing, shareMaxBytes); // its size wasn't given
+        } else {
+          tooBig++;
+        }
       } catch (e) {
         debugPrint('[Share] copy failed: $e');
         unreadable++;
@@ -317,20 +380,28 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
       if (!mounted) return null;
       showToast(
         context,
-        unreadable == 0 ? kUploadTooBig : kShareUnreadable,
+        missing > 0
+            ? noSpaceText(missing)
+            : unreadable == 0
+            ? kUploadTooBig
+            : kShareUnreadable,
         error: true,
       );
       return null; // the picker stays (D8)
     }
-    if (tooBig > 0) {
-      showToast(context, tooBigLeftOut(tooBig), error: true);
-    } else if (unreadable > 0) {
-      showToast(context, unreadableLeftOut(unreadable), error: true);
-    }
-    return ReadyShare(
-      chatName: first.displayName,
-      files: files,
-      text: share.hasText ? share.text : null,
+    return (
+      ReadyShare(
+        chatName: first.displayName,
+        files: files,
+        text: share.hasText ? share.text : null,
+      ),
+      missing > 0
+          ? noSpaceText(missing)
+          : tooBig > 0
+          ? tooBigLeftOut(tooBig)
+          : unreadable > 0
+          ? unreadableLeftOut(unreadable)
+          : null,
     );
   }
 
@@ -372,7 +443,6 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
         : convs
               .where((c) => c.displayName.toLowerCase().contains(query))
               .toList();
-    final summaryHeight = MediaQuery.textScalerOf(context).scale(18) + 6;
 
     final Widget list;
     if (!convsAsync.hasValue) {
@@ -383,22 +453,19 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
         subtitle: _isShare
             ? 'Add a friend first, then share again.'
             : 'Add a friend first.',
-        withMascot: false,
       );
     } else if (shown.isEmpty) {
-      list = Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        child: Text(
-          'No chats match ‘${_query.trim()}’.',
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 13, height: 18 / 13, color: t.inkFaint),
-        ),
+      list = EmptyState(
+        act: CapyAct.rest,
+        title: 'Nothing found',
+        subtitle: 'No chats match “${_query.trim()}”.',
       );
     } else {
       list = ListView(
         padding: const EdgeInsets.only(bottom: 24),
         children: [
-          const SectionHeader('Chats'),
+          const TopRoom(),
+          const SectionHeader('Chats', top: 16, start: 28),
           for (final c in shown) _row(c),
         ],
       );
@@ -409,77 +476,66 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
       canPop: !_sending || _progress?.startsWith('Opening') == true,
       child: Scaffold(
         backgroundColor: t.bg,
-        appBar: pageAppBar(
-          context,
-          _isShare ? 'Send to' : 'Forward to',
-          leading: IconButton(
-            icon: Icon(Icons.close, color: t.ink),
+        body: FloatingPage(
+          title: _isShare ? 'Send to' : 'Forward to',
+          leading: FloatingButton(
+            icon: AppIcons.close,
             tooltip: _isShare ? 'Cancel sharing' : 'Cancel forwarding',
             onPressed: () => Navigator.of(context).maybePop(),
           ),
-          bottom: PreferredSize(
-            preferredSize: Size.fromHeight(summaryHeight),
+          subtitle: summary,
+          // Out of the way, in its place, while the messages are on their way.
+          below: Visibility(
+            visible: _progress == null,
+            maintainState: true,
+            maintainAnimation: true,
+            maintainSize: true,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(72, 0, 16, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  summary,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    height: 18 / 13,
-                    color: t.inkSoft,
-                  ),
-                ),
+              // On the cards' own edge.
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+              child: SearchField(
+                hint: 'Search chats',
+                onChanged: (v) => setState(() => _query = v),
               ),
             ),
           ),
-        ),
-        body: Stack(
-          children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                  child: SearchField(
-                    hint: 'Search chats',
-                    onChanged: (v) => setState(() => _query = v),
-                  ),
-                ),
-                Expanded(child: list),
-                _sendBar(context),
-              ],
-            ),
-            if (_progress != null)
-              Positioned.fill(
-                child: ColoredBox(
-                  color: t.bg.withValues(alpha: 0.92),
-                  child: Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const BusySpinner(),
-                          const SizedBox(height: 12),
-                          Semantics(
-                            liveRegion: true,
-                            child: Text(
-                              _progress!,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(fontSize: 15, color: t.ink),
+          child: Stack(
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: Stack(children: [list, const BottomFade()])),
+                  _sendBar(context),
+                ],
+              ),
+              if (_progress != null)
+                Positioned.fill(
+                  child: ColoredBox(
+                    color: t.bg.withValues(alpha: 0.92),
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const BusySpinner(),
+                            const SizedBox(height: 12),
+                            Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                _progress!,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: AppType.subheadline, color: t.ink),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -499,7 +555,7 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
           : ConversationPreviewText(
               conversation: c,
               fallback: fallback,
-              style: TextStyle(fontSize: 13, color: t.inkSoft),
+              style: TextStyle(fontSize: AppType.subheadline, color: t.inkSoft),
             ),
       semanticSubtitle: blocked ? kCantSendHere : null,
       time: c.lastMessageAt == null ? null : chatTileTime(c.lastMessageAt!),
@@ -510,8 +566,12 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
       onTap: () => _toggle(c),
     );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-      child: blocked ? Opacity(opacity: 0.5, child: tile) : tile,
+      // Home's row: same edges, same gap, and no dead gap between two.
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: HitPad(
+        vertical: 8,
+        child: blocked ? Opacity(opacity: 0.5, child: tile) : tile,
+      ),
     );
   }
 
@@ -520,65 +580,78 @@ class _ShareTargetScreenState extends ConsumerState<ShareTargetScreen> {
     final t = context.t;
     final n = _picked.length;
     final names = _picked.map((c) => c.displayName).join(', ');
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: t.surface,
-        border: Border(top: BorderSide(color: t.line)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    n == 0 ? 'Pick up to $kMaxSendTargets chats' : names,
-                    key: const Key('send-to-names'),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 14,
-                      height: 20 / 14,
-                      color: n == 0 ? t.inkSoft : t.ink,
-                      fontWeight: n == 0 ? FontWeight.w400 : FontWeight.w600,
+    // The message field's shape, in its place.
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
+        child: FloatingSurface(
+          radius: WarmPopTokens.radiusXl + 8,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 8, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      n == 0 ? 'Pick up to $kMaxSendTargets chats' : names,
+                      key: const Key('send-to-names'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: AppType.subheadline,
+                        height: 20 / AppType.subheadline,
+                        color: n == 0 ? t.inkSoft : t.ink,
+                        fontWeight: n == 0 ? FontWeight.w400 : FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 12),
-              Semantics(
-                button: true,
-                enabled: n > 0,
-                label: n == 0
-                    ? 'Send'
-                    : 'Send to $n ${n == 1 ? 'chat' : 'chats'}',
-                excludeSemantics: true,
-                onTap: n == 0 ? null : _send,
-                // The count is drawn in a fixed slot so the button keeps
-                // its width from 0 to 5.
-                child: AppButton(
-                  key: const Key('send-to-send'),
-                  onPressed: n == 0 ? null : _send,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text('Send'),
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        width: 14,
-                        child: Text(
-                          n == 0 ? '' : '$n',
-                          textAlign: TextAlign.center,
+                const SizedBox(width: 12),
+                Semantics(
+                  button: true,
+                  enabled: n > 0,
+                  label: n == 0
+                      ? 'Send'
+                      : 'Send to $n ${n == 1 ? 'chat' : 'chats'}',
+                  excludeSemantics: true,
+                  onTap: n == 0 ? null : _send,
+                  // As wide as "Send 5" from the start, so it never changes size.
+                  child: AppButton(
+                    key: const Key('send-to-send'),
+                    onPressed: n == 0 ? null : _send,
+                    // The bar's 32 less the 8 around it.
+                    radius: WarmPopTokens.radiusXl,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        const Visibility.maintain(
+                          visible: false,
+                          child: Text('Send $kMaxSendTargets'),
                         ),
-                      ),
-                    ],
+                        // In the middle as a whole; the word glides over when
+                        // the number comes or goes.
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text('Send'),
+                            AnimatedSize(
+                              duration: motionOf(
+                                context,
+                                WarmPopTokens.motionFast,
+                              ),
+                              curve: WarmPopTokens.curveEnter,
+                              child: Text(n == 0 ? '' : ' $n'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
