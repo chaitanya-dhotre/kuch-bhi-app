@@ -20,6 +20,12 @@ class SecureStorageService {
 
   final FlutterSecureStorage _storage;
 
+  /// Everything at this moment, in one read. For the background part of a
+  /// push, where every further read would cost a quarter of a second, and
+  /// which must not change any of it.
+  static Future<SecureStorageService> snapshot() async => SecureStorageService(
+      storage: _Snapshot(await SecureStorageService().readAll()));
+
   static const _keyAuthToken       = 'auth_token';
   static const _keyCurrentUserId   = 'current_user_id';
   static const _keyPrivateKey      = 'private_key';
@@ -469,6 +475,70 @@ class SecureStorageService {
     _queue = run.then((_) {}, onError: (_) {});
     return run;
   }
+}
+
+class _Snapshot extends FlutterSecureStorage {
+  const _Snapshot(this._all);
+  final Map<String, String> _all;
+
+  @override
+  Future<String?> read({
+    required String key,
+    IOSOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    MacOsOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async =>
+      _all[key];
+
+  @override
+  Future<Map<String, String>> readAll({
+    IOSOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    MacOsOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) async =>
+      _all;
+
+  @override
+  Future<void> write({
+    required String key,
+    required String? value,
+    IOSOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    MacOsOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) =>
+      throw UnsupportedError('a snapshot is read-only');
+
+  @override
+  Future<void> delete({
+    required String key,
+    IOSOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    MacOsOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) =>
+      throw UnsupportedError('a snapshot is read-only');
+
+  @override
+  Future<void> deleteAll({
+    IOSOptions? iOptions,
+    AndroidOptions? aOptions,
+    LinuxOptions? lOptions,
+    WebOptions? webOptions,
+    MacOsOptions? mOptions,
+    WindowsOptions? wOptions,
+  }) =>
+      throw UnsupportedError('a snapshot is read-only');
 }
 
 /// One vault slot on disk.

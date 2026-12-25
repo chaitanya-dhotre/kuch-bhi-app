@@ -93,8 +93,8 @@ class SignalStore {
         .getSingleOrNull(),
   );
 
-  /// "Reset secure session", a peer's identity change, a resend request:
-  /// the next message to [peer] starts a new PQXDH session.
+  /// "Reset secure session", a peer's identity change: the next message to
+  /// [peer] starts a new PQXDH session.
   Future<void> deleteSession(String peer) => _db.customStatement(
     'DELETE FROM sig_sessions WHERE peer = ?',
     [peer],

@@ -255,6 +255,9 @@ class ContactKeyStore {
   /// User ids whose pin row changed in this process.
   Stream<String> get changes => _changes.stream;
 
+  /// Pins a restore wrote straight into the table: open screens read again.
+  void announce(Iterable<String> userIds) => userIds.forEach(_changes.add);
+
   Stream<ContactKey?> watch(String userId) async* {
     yield await get(userId);
     yield* changes.where((id) => id == userId).asyncMap((_) => get(userId));
@@ -405,10 +408,19 @@ class ContactKeyStore {
   /// The caller writes the chat line for [IdentityChange.switched],
   /// `reset`, `forced` and `quiet`, and drops the session when the identity
   /// key changed.
+  ///
+  /// With no identity key pinned and no code ever compared, a `reset` or
+  /// `change` is a first meeting: pinned on the server's word like a `first`,
+  /// not verified. The server took it only with the friend's last recovery
+  /// key; a server that lies could send a `first` as well.
+  ///
+  /// While [backupStillBrings] the pins, what can't be checked for want of one
+  /// is not judged: nothing is written, and the row is looked at again later.
   Future<IdentityChange> observeIdentity(
     PublishedIdentity pub,
     ProofChecker check, {
     String? serverOldKey,
+    Future<bool> Function()? backupStillBrings,
   }) async {
     if (pub.identityKey.isEmpty || pub.userId.isEmpty) {
       return IdentityChange.none;
@@ -449,6 +461,9 @@ class ContactKeyStore {
             verdict = IdentityChange.switched;
             verified = false;
           }
+        case 'reset' || 'change' when pinnedIk == null && pin?.verified != true:
+          if (await backupStillBrings?.call() ?? false) return IdentityChange.none;
+          verdict = IdentityChange.first;
         case 'reset':
         case 'change':
           final rk = pin?.resetKey;
@@ -479,6 +494,9 @@ class ContactKeyStore {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (verdict == IdentityChange.quiet) {
       if (pin?.idState == IdState.quiet) return IdentityChange.none; // told
+      if (pinnedIk == null && (await backupStillBrings?.call() ?? false)) {
+        return IdentityChange.none;
+      }
       await _ensureRow(pub.userId, serverOldKey, now);
       await _db.customStatement(
         'UPDATE contact_keys SET id_state = ?, updated_at = ? WHERE user_id = ?',

@@ -149,6 +149,17 @@ Future<Map<String, String?>> _isoDecryptBatch(Map<String, dynamic> args) async {
   return out;
 }
 
+/// [EncryptionService.decryptBody] without the hop to another isolate, for a
+/// notification's one short text.
+Future<String?> openBody(String ciphertext, String iv, List<int> contentKey,
+        String recordId) async =>
+    (await _isoDecryptBatch({
+      'key': contentKey,
+      'items': [
+        {'id': '_', 'ciphertext': ciphertext, 'iv': iv, 'aad': recordId},
+      ],
+    }))['_'];
+
 /// Decrypts raw bytes (for media). Returns the clear bytes, or null on failure.
 Future<List<int>?> _isoDecryptBytes(Map<String, dynamic> args) async {
   try {

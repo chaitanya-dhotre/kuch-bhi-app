@@ -69,9 +69,9 @@ abstract class BackupServer {
     void Function(int done, int total)? onProgress,
   });
 
-  /// A create whose id already exists is success (a retry after the create
-  /// landed but before the slot was saved).
-  Future<void> create(BackupChunk chunk);
+  /// False when the chunk's number is taken: an earlier create landed, but
+  /// its answer or the saved slot was lost.
+  Future<bool> create(BackupChunk chunk);
   Future<void> delete(String id);
 }
 
@@ -115,7 +115,7 @@ class PbBackupServer implements BackupServer {
   }
 
   @override
-  Future<void> create(BackupChunk c) async {
+  Future<bool> create(BackupChunk c) async {
     try {
       await _col.create(body: {
         'id': c.id,
@@ -124,12 +124,16 @@ class PbBackupServer implements BackupServer {
         'seq': c.seq,
         'sealed': c.sealed,
       });
+      return true;
     } on ClientException catch (e) {
-      final id = e.response['data'] is Map ? e.response['data']['id'] : null;
+      // The server names its unique index (user, epoch, seq), not the id.
+      final data = e.response['data'];
       if (e.statusCode == 400 &&
-          id is Map &&
-          id['code'] == 'validation_not_unique') {
-        return;
+          data is Map &&
+          data.values.any(
+            (f) => f is Map && f['code'] == 'validation_not_unique',
+          )) {
+        return false;
       }
       rethrow;
     }
@@ -334,8 +338,7 @@ class HistoryBackupService {
     return List.generate(16, (_) => a[r.nextInt(a.length)]).join();
   }
 
-  /// A deterministic record id per (user, epoch, seq), so a retried upload
-  /// is "duplicate id = success" instead of a second chunk.
+  /// A deterministic record id per (user, epoch, seq).
   static String chunkId(String uid, String epoch, int seq) =>
       DecryptPass.fingerprintOf(utf8.encode('$uid|$epoch|$seq'))
           .substring(0, 15);
@@ -467,21 +470,26 @@ class HistoryBackupService {
       'WHERE updated_at > ? ORDER BY updated_at',
       variables: [Variable.withInt(since)],
     ).get();
-    if (rows.isEmpty) return;
+    // Pins made since signing back in are the server's word, and newer than
+    // the backup's checked ones: they wait until those are back.
+    if (rows.isEmpty || await restoreOwed()) return;
     await db.transaction(() async {
       for (final r in rows) {
+        final ik = r.read<String?>('identity_key');
         await queue.add({
-          't': 'pin',
+          // An identity pin (signal P4, §6) has a kind of its own: builds 5–8
+          // take changed-at from `t`, so a `pin` with `ik` would leave them a
+          // pin they can't read. They skip a kind they don't know.
+          't': ik == null ? 'pin' : 'idpin',
           'user': r.read<String>('user_id'),
           'x': r.read<String>('key'),
           'ver': r.read<int>('verified') == 1,
           'at': r.read<int>('updated_at'),
-          // Signal P4: the identity pin rides along (§6 `pin`).
-          if (r.read<String?>('identity_key') != null) ...{
-            'ik': r.read<String?>('identity_key'),
+          if (ik != null) ...{
+            'ik': ik,
             'rk': r.read<String?>('reset_key'),
             'st': r.read<String?>('id_state'),
-            't': r.read<int?>('id_changed_at'),
+            'ca': r.read<int?>('id_changed_at'),
           },
         });
       }
@@ -603,7 +611,7 @@ class HistoryBackupService {
             chunkAad(uid, s.epoch, s.nextSeq),
           ));
           assert(sealed.length == chars);
-          await server.create(BackupChunk(
+          final saved = await server.create(BackupChunk(
             id: chunkId(uid, s.epoch, s.nextSeq),
             user: uid,
             epoch: s.epoch,
@@ -612,6 +620,9 @@ class HistoryBackupService {
           ));
           s = BackupSlot(s.pub, s.epoch, s.nextSeq + 1);
           await _saveSlot(uid, s);
+          // What is there may hold less than this batch, so the batch goes
+          // again under the next number; a restore reads an entry twice.
+          if (!saved) continue;
         }
         await queue.remove(taken);
       }
@@ -855,8 +866,18 @@ class HistoryBackupService {
         case 'msg':
           msgs[e['id'] as String] = e;
         case 'pin':
+        case 'idpin':
+        // Builds 5–8 wrote an identity pin's changed-at over its kind. Every
+        // other kind has always been a string.
+        case int() || null when e['ik'] is String:
           final u = e['user'] as String;
-          if ((pins[u]?['at'] as int? ?? -1) <= (e['at'] as int? ?? 0)) {
+          final old = pins[u];
+          final has = e['ik'] != null, had = old?['ik'] != null;
+          // The latest wins, but a pin never loses its identity key: a later
+          // entry without one is from a phone that lost the pin.
+          if (has != had
+              ? has
+              : (old?['at'] as int? ?? -1) <= (e['at'] as int? ?? 0)) {
             pins[u] = e;
           }
         case 'floor':
@@ -962,28 +983,32 @@ class HistoryBackupService {
     for (final p in pins) {
       final user = p['user'] as String;
       final x = p['x'] as String?;
-      if (x == null || x.isEmpty) continue;
       final ik = p['ik'] as String?;
       if (ik != null && ik.isNotEmpty) {
         await db.customStatement(
           'INSERT OR IGNORE INTO contact_keys (user_id, key, updated_at) '
           'VALUES (?, ?, ?)',
-          [user, x, now],
+          [user, x ?? '', now], // may be pinned before any old key was seen
         );
         await db.customStatement(
           'UPDATE contact_keys SET identity_key = ?, reset_key = ?, '
-          'id_state = ?, id_changed_at = ?, verified = ? WHERE user_id = ?',
+          'id_state = ?, id_changed_at = ?, verified = ? WHERE user_id = ? '
+          // A key checked in person on this phone since then stays.
+          'AND NOT (verified = 1 AND identity_key IS NOT NULL '
+          'AND updated_at >= ?)',
           [
             ik,
             p['rk'],
             p['st'],
-            p['t'],
+            p['t'] is int ? p['t'] : p['ca'], // builds 5–8: in `t`
             p['ver'] == true && identities[user] == ik ? 1 : 0,
             user,
+            p['at'] as int? ?? 0,
           ],
         );
         continue;
       }
+      if (x == null || x.isEmpty) continue;
       final verified = p['ver'] == true && current[user] == x;
       await db.customStatement(
         'INSERT OR IGNORE INTO contact_keys (user_id, key, updated_at) '
@@ -995,6 +1020,7 @@ class HistoryBackupService {
         [verified ? 1 : 0, user, x],
       );
     }
+    db.contactKeys.announce(ids);
   }
 
   /// Deletes epochs a restore couldn't open, after the user agreed.

@@ -185,7 +185,10 @@ class MessageRepositoryImpl implements MessageRepository {
       db: db,
       epoch: () => _sessionEpoch,
       authValid: () => _pb.authStore.isValid,
-      forgetMedia: (sid) => mediaBlobStore.forgetLocal(sid),
+      forgetMedia: (sid) {
+        unawaited(FcmService.messageDeleted(sid));
+        return mediaBlobStore.forgetLocal(sid);
+      },
     );
     // Task 8: DecryptPass (spec §8) — same ctor pattern so its apply-step
     // guard reads the repo's LIVE session epoch (dropped results after
@@ -214,6 +217,7 @@ class MessageRepositoryImpl implements MessageRepository {
       sessions: sessions,
       senderKeys: senderKeys,
       myId: () => storage.getCurrentUserId(),
+      backupStillBrings: _backupStillBrings,
     );
     // Signal P5: a sender key that arrives re-runs held scheme-3 rows; new
     // chain steps write their system lines on this phone (§2).
@@ -223,6 +227,7 @@ class MessageRepositoryImpl implements MessageRepository {
     // Signal P4: key changes write their chat lines and re-run held rows
     // and held sends; a resend's key reaches the decrypt pass.
     identity?.onLine = _emitIdLine;
+    identity?.backupStillBrings = () async => await _backupStillBrings() != null;
     identity?.onPinsChanged = (_) {
       unawaited(envelopeQueue.run());
       unawaited(retryPendingMessages());
@@ -314,6 +319,7 @@ class MessageRepositoryImpl implements MessageRepository {
       _repairMissCounts.clear(); // and the repair give-up count is per-user
       _owedChats.clear(); // O3: no catch-up for the previous user's chats
       _p5Seen.clear(); // signal P5: the next account's groups get their pass
+      _signedInNow = authenticated;
       if (authenticated) unawaited(_signalStart());
       // C (2026-10-14): the group-key memory is session-scoped too — without
       // this the next account would read the previous account's keys from
@@ -334,6 +340,7 @@ class MessageRepositoryImpl implements MessageRepository {
         _mediaResumeRetry?.cancel();
         identity?.stop(); // signal P4: no bundle or envelope watch either
         inbox?.stop();
+        sessions?.stop();
         chain?.stop(); // signal P5: no chain watch, no cached views
         senderKeys?.stop();
         mediaUploadService.cancelVideo(); // its result has no owner any more
@@ -343,6 +350,9 @@ class MessageRepositoryImpl implements MessageRepository {
   }
 
   bool _wasAuthenticated = false;
+
+  /// The sign-in happened in this run of the app.
+  bool _signedInNow = false;
   String? _realtimeUserId;
   Timer? _reconnectDebounce;
 
@@ -447,6 +457,26 @@ class MessageRepositoryImpl implements MessageRepository {
   /// Signal P6: true once the pre-switch keys are safe in the history
   /// backup, or backup is off (wired to HistoryBackupService).
   Future<bool> Function()? legacyKeysSaved;
+
+  /// Whether the history backup still has to be restored (wired to
+  /// HistoryBackupService).
+  Future<bool> Function()? restoreOwed;
+
+  /// When this phone signed out, while the backup may still bring the keys of
+  /// messages from before that, and friends' pins. Only in the run of the
+  /// sign-in: for someone who never types the recovery key, the next start
+  /// asks for the messages and judges the friends' keys without it.
+  Future<DateTime?> _backupStillBrings() async {
+    try {
+      if (!_signedInNow || !(await restoreOwed?.call() ?? false)) return null;
+      final at = int.tryParse(
+          await db.settingsDao.getSetting(kSignedOutAt) ?? '');
+      return at == null ? null : DateTime.fromMillisecondsSinceEpoch(at);
+    } catch (e) {
+      debugPrint('[Signal] restore state not read: $e');
+      return null;
+    }
+  }
 
   /// Signal P6 (§10): after the legacy deletion date the old key goes. While
   /// it is still here, every chat key and group-key version it opens goes
@@ -723,8 +753,7 @@ class MessageRepositoryImpl implements MessageRepository {
   void _rowsOpened(List<String> localIds) {
     unawaited(decryptPass.runFor(localIds).catchError(
         (Object e) => debugPrint('[Envelope] body read failed: $e')));
-    // A resend calls this inside its transaction; read once that is saved.
-    Zone.root.run(() => unawaited(_mediaKeysCame(localIds)));
+    unawaited(_mediaKeysCame(localIds));
   }
 
   Future<void> _mediaKeysCame(List<String> localIds) async {
@@ -3352,6 +3381,9 @@ class MessageRepositoryImpl implements MessageRepository {
 
   @override
   Future<void> markConversationRead(String conversationId) async {
+    // However the chat was opened: only a tap on the notification clears it
+    // by itself.
+    unawaited(FcmService.cancelChatNotification(conversationId));
     try {
       final myId = await _myId();
       if (myId.isEmpty) return;
@@ -4264,6 +4296,11 @@ class MessageRepositoryImpl implements MessageRepository {
         ),
       );
       await _syncConversations(myId);
+      // The restore brought the pins back: what was not judged without them
+      // is judged now, and the chats a warning goes into are here.
+      await identity?.syncFriends().catchError((Object e) {
+        debugPrint('[Identity] friends sync after the restore failed: $e');
+      });
       final convs = await db.conversationsDao.watchAllConversations().first;
       final convTotal = convs.length;
       final totalWatch = Stopwatch()..start();
@@ -5286,6 +5323,9 @@ class MessageRepositoryImpl implements MessageRepository {
       '[Msg] resyncOnResume — path=${light ? 'light' : 'full'}'
       '${awayFor != null ? ' away=${awayFor.inMilliseconds}ms' : ''}',
     );
+    // 0. The background part of a push writes rows on its own connection, and
+    //    this one's streams hear nothing of it: read them again.
+    db.markTablesUpdated({db.messagesTable});
     // 1. Force-reconnect the SSE subscriptions. Android suspends the socket
     //    while backgrounded and events sent in that window are lost forever —
     //    a fresh subscribe guarantees a live connection. _reconnect() is
@@ -7920,6 +7960,7 @@ final messageRepositoryProvider = Provider<MessageRepository>((ref) {
   // Signal P6: read lazily (the backup service reads the identity service).
   repo.legacyKeysSaved =
       () => ref.read(historyBackupServiceProvider).legacyKeysSaved();
+  repo.restoreOwed = () => ref.read(historyBackupServiceProvider).restoreOwed();
   FcmService.setRepository(repo);
   return repo;
 });

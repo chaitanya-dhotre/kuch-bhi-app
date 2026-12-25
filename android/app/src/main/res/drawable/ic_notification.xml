@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app icon's capybara as one filled shape: Android draws a notification's
+     small icon in one colour, and the launcher icon becomes a plain disc. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="680"
+    android:viewportHeight="680">
+    <group android:translateX="20" android:translateY="42">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M133,270 C95,330 76,400 78,490 C120,545 220,577 320,577 C420,577 520,545 562,490 C564,400 548,330 510,270 C553,243 562,196 535,170 C505,143 456,158 447,212 C410,192 365,182 320,182 C275,182 230,192 193,212 C184,158 135,143 105,170 C78,196 87,243 133,270 ZM155,318 a27,33 0 1,0 54,0 a27,33 0 1,0 -54,0 ZM431,318 a27,33 0 1,0 54,0 a27,33 0 1,0 -54,0 ZM306,392 h28 v88 C345,500 380,502 400,484 L418,506 C388,532 345,530 320,508 C295,530 252,532 222,506 L240,484 C260,502 295,500 306,480 ZM255,378 a20,14 0 1,0 40,0 a20,14 0 1,0 -40,0 ZM345,378 a20,14 0 1,0 40,0 a20,14 0 1,0 -40,0 ZM238,98 a82,70 0 1,0 164,0 a82,70 0 1,0 -164,0 ZM322,22 C350,-22 395,-18 420,8 C396,34 350,38 322,22 Z"/>
+    </group>
+</vector>

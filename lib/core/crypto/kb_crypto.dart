@@ -84,12 +84,14 @@ class KbCrypto {
   }
 
   /// PQXDH from the peer's bundle. Throws -7 when a bundle signature is bad.
+  /// On top of [current], the peer's messages on the old session still open.
   SessionRecord sessionStart(
     IdentityKeyPair pair,
     int registrationId,
     String peer,
-    PeerBundle b,
-  ) {
+    PeerBundle b, {
+    SessionRecord? current,
+  }) {
     final o = _b.call(
       'session_start',
       KbFields()
@@ -103,7 +105,8 @@ class KbCrypto {
           .bytes(b.signedSignature)
           .u32(b.kyberId)
           .bytes(b.kyberPublic)
-          .bytes(b.kyberSignature),
+          .bytes(b.kyberSignature)
+          .bytes(current?.bytes ?? const []),
     );
     return SessionRecord(o[0]);
   }

@@ -10,11 +10,31 @@ import 'package:pocketbase/pocketbase.dart';
 
 import '../core/constants/app_constants.dart';
 import '../core/router/app_router.dart';
+import '../core/utils/serial_per_key.dart';
 import '../data/local/database/app_database.dart';
 import '../data/local/database/tables/app_settings_table.dart';
 import '../data/local/secure_storage/secure_storage_service.dart';
 import '../domain/entities/conversation.dart';
 import '../domain/repositories/message_repository.dart';
+import '../features/chat/chat_run_grouping.dart' show albumTypesLabel;
+import '../features/chat/widgets/message_body_text.dart'
+    show conversationPreviewLabel;
+import '../infrastructure/ingest/ingest_batch.dart';
+import '../infrastructure/ingest/ingest_boundary.dart';
+import 'message_peek.dart';
+import 'notification_detail.dart';
+
+/// A message a push announced: what its chat's notification keeps of it.
+typedef PushedMessage = ({String id, String senderId, String name});
+
+/// One line of a chat's notification. [text] is the app's own word for the
+/// kind, or the message itself when [own] is true.
+typedef NotificationLine = ({
+  PushedMessage from,
+  String text,
+  DateTime? at,
+  bool own,
+});
 
 class FcmService {
   FcmService._();
@@ -45,13 +65,19 @@ class FcmService {
     _repository = repo;
   }
 
+  @visibleForTesting
+  static void setStoresForTest(AppDatabase? db, SecureStorageService? storage) {
+    _db = db;
+    _storage = storage;
+  }
+
   /// Initializes local notifications + all channels. Idempotent and safe to
   /// call from the background isolate (which does NOT run [init]).
   static Future<void> _ensureNotifications() async {
     if (_notificationsReady) return;
     await _localNotifications.initialize(
       const InitializationSettings(
-        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        android: AndroidInitializationSettings('@drawable/ic_notification'),
       ),
       // Tap routing — this response channel fires ONLY while the app is
       // running (foreground or background-alive). A tap that cold-starts
@@ -398,77 +424,156 @@ class FcmService {
 
   static Future<void> _handleForegroundMessage(RemoteMessage msg) async {
     if (!await _signedIn()) return;
-    final data = msg.data;
-    final type = data['type'] as String?;
-
-    if (type == 'friend_request') {
-      await _showFriendRequestNotification(data);
-      return;
-    }
-    if (type == 'group_invite') {
-      await _showGroupInviteNotification(data);
-      return;
-    }
-    if (type != 'new_message') return;
-
-    final messageId      = data['message_id'] as String?;
-    final conversationId = data['conversation_id'] as String?;
-    if (messageId == null || conversationId == null) return;
-
-    await _markDelivered(messageId, conversationId);
-
-    // Fetch and cache message in the local database so it displays immediately
-    if (_repository != null) {
-      try {
-        debugPrint('[FCM] Fetching message $messageId in foreground');
-        await _repository!.fetchAndCacheSingleMessage(messageId, conversationId);
-      } catch (e) {
-        debugPrint('[FCM] Failed to fetch/cache message in foreground: $e');
-      }
-    }
-
-    // Only show notification if the user is not currently in the chat screen
-    // for this conversation, and the chat is not muted (mute spec D-1).
-    if (conversationId != activeConversationId &&
-        !await _isMuted(conversationId)) {
-      await _showMessageNotification(data);
-    }
+    await _handle(msg.data, (messageId, conversationId) async {
+      final repo = _repository;
+      if (repo == null) return _cacheMessageBackground(messageId, conversationId);
+      // Cached at once, so the chat has it when it opens. A deleted message
+      // is cached as deleted.
+      await repo.fetchAndCacheSingleMessage(messageId, conversationId);
+      return false;
+    });
   }
 
   // ── Background handler (called from main.dart) ─────────────────
 
   static Future<void> handleBackgroundMessage(RemoteMessage msg) async {
     if (!await _signedIn()) return;
+    // One read of the protected storage for the whole push: each one costs a
+    // quarter of a second on the Redmi, however small. A new one per push:
+    // this part of the app can live for days.
+    try {
+      _storage = await SecureStorageService.snapshot();
+    } catch (e) {
+      _storage = null; // each read tries for itself
+      debugPrint('[FCM] storage snapshot failed: ${e.runtimeType}');
+    }
     // The background isolate has NOT run init() — set up notifications first,
     // otherwise the channel doesn't exist and nothing is shown.
     await _ensureNotifications();
+    // Pre-cache the message so it's already in Drift when the user opens the
+    // app from the notification (fixes "notification arrives but no message").
+    await _handle(msg.data, _cacheMessageBackground)
+        .whenComplete(() => _storage = null);
+  }
 
-    final data = msg.data;
-    final type = data['type'] as String?;
+  /// A type this build doesn't know is a newer server's: nothing to do.
+  static Future<void> _handle(
+    Map<String, dynamic> data,
+    Future<bool> Function(String messageId, String conversationId) fetch,
+  ) =>
+      switch (data['type']) {
+        'new_message' => handleNewMessage(data, fetch),
+        'message_deleted' => handleDeletedPush(data),
+        'friend_request' || 'group_invite' => showRequest(data),
+        _ => Future.value(),
+      };
 
-    if (type == 'friend_request') {
-      await _showFriendRequestNotification(data);
-      return;
-    }
-    if (type == 'group_invite') {
-      await _showGroupInviteNotification(data);
-      return;
-    }
-    if (type != 'new_message') return;
+  /// How long a notification waits to learn the message's kind, and its text
+  /// where that may show. After that it says "New message" and is corrected
+  /// without a sound.
+  static const kindWait = Duration(seconds: 3);
 
+  /// How long one push may hold up the next: Android hands them over one at a
+  /// time, and the server's client has no time limit of its own.
+  static const _restWait = Duration(seconds: 10);
+
+  /// Fetch, show, then mark delivered: the friend sees it before the sender's
+  /// tick does. [fetch] caches the message and is true when it was already
+  /// deleted for everyone.
+  @visibleForTesting
+  static Future<void> handleNewMessage(
+    Map<String, dynamic> data,
+    Future<bool> Function(String messageId, String conversationId) fetch,
+  ) async {
     final messageId      = data['message_id'] as String?;
     final conversationId = data['conversation_id'] as String?;
     if (messageId == null || conversationId == null) return;
 
-    await _markDelivered(messageId, conversationId);
-    // Pre-cache the message so it's already in Drift when the user opens the
-    // app from the notification (fixes "notification arrives but no message").
-    await _cacheMessageBackground(messageId, conversationId);
-    // Mute spec D-1: delivered + pre-cache above still run, so the sender's
-    // ticks never reveal a mute; only the notification is skipped.
-    if (await _isMuted(conversationId)) return;
-    await _showMessageNotification(data);
+    var late = false;
+    final fetching = () async {
+      var deleted = false;
+      try {
+        deleted = await fetch(messageId, conversationId);
+      } catch (e) {
+        debugPrint('[FCM] fetch failed: $e');
+      }
+      return (deleted: deleted, text: deleted ? null : await _text(messageId));
+    }();
+    final (:deleted, :text) = await fetching.timeout(kindWait, onTimeout: () {
+      late = true;
+      return (deleted: false, text: null);
+    });
+    // Mute spec D-1: the fetch and the delivered mark still run, so the
+    // sender's ticks never reveal a mute; only the notification is skipped.
+    final muted = await _isMuted(conversationId);
+    if (!deleted && !muted) {
+      await _updateChatNotification(
+        conversationId,
+        add: (
+          id: messageId,
+          senderId: data['sender_id'] as String? ?? '',
+          name: _senderName(data),
+        ),
+        texts: {messageId: ?text},
+      );
+    }
+    await Future.wait([
+      _markDelivered(messageId, conversationId),
+      if (late)
+        fetching.then((r) => _updateChatNotification(
+              conversationId,
+              remove: r.deleted ? messageId : null,
+              texts: {messageId: ?r.text},
+            )),
+    ]).timeout(_restWait, onTimeout: () => const []);
   }
+
+  /// The message itself, when its chat's notification may show it. Null says
+  /// the kind, as for anything that can't be opened here.
+  static Future<String?> _text(String messageId) async {
+    AppDatabase? localDb;
+    try {
+      localDb = _db ?? AppDatabase();
+      final row = await localDb.messagesDao.getMessageByServerId(messageId);
+      if (row == null || row.type != 'text') return null;
+      final chat = await localDb.conversationsDao
+          .getConversationById(row.conversationId);
+      if (row.conversationId == activeConversationId ||
+          isMutedAt(chat?.muteUntil, DateTime.now()) ||
+          await _chosen(localDb) != NotificationDetail.message ||
+          await _detail(localDb, chat, [row]) != NotificationDetail.message) {
+        return null;
+      }
+      final text =
+          await MessagePeek(localDb, _storage ?? SecureStorageService())
+              .text(row);
+      // A long one would make the notification too big for Android to take.
+      const most = 500;
+      return text == null || text.runes.length <= most
+          ? text
+          : '${String.fromCharCodes(text.runes.take(most))}…';
+    } catch (e) {
+      debugPrint('[FCM] text not read: ${e.runtimeType}');
+      return null;
+    } finally {
+      if (_db == null && localDb != null) await localDb.close();
+    }
+  }
+
+  static Future<NotificationDetail> _chosen(AppDatabase db) async =>
+      chosenDetail(await db.settingsDao.getSetting(kShowInNotifications));
+
+  static Future<NotificationDetail> _detail(
+    AppDatabase db,
+    ConversationsTableData? chat,
+    Iterable<MessagesTableData> rows,
+  ) async =>
+      notificationDetail(
+        chosen: await _chosen(db),
+        hideNames: await _hideNames(),
+        disappearing: (chat?.disappearingDuration ?? 0) > 0 ||
+            rows.any((r) => (r.disappearAfter ?? 0) > 0),
+      );
 
   /// Mute spec D-1: true while the chat's local `mute_until` is in the
   /// future. Any read failure counts as not muted (never lose a notification).
@@ -491,14 +596,70 @@ class FcmService {
   static bool isMutedAt(DateTime? muteUntil, DateTime now) =>
       muteUntil != null && muteUntil.isAfter(now);
 
-  /// Mute spec D-7: clears the chat's notification already in the tray
-  /// (same id [_showMessageNotification] uses).
-  static Future<void> cancelChatNotification(String conversationId) async {
+  /// Clears the chat's notification already in the tray: the chat was opened,
+  /// read or muted (mute spec D-7).
+  static Future<void> cancelChatNotification(String conversationId) =>
+      _tray.run(conversationId, () async {
+        try {
+          await _ensureNotifications();
+          await _localNotifications.cancel(conversationId.hashCode);
+        } catch (e) {
+          debugPrint('[FCM] cancel notification failed: $e');
+        }
+      });
+
+  /// Signed out: names and texts of that account leave the shade.
+  static Future<void> clearAll() async {
     try {
-      await _ensureNotifications();
-      await _localNotifications.cancel(conversationId.hashCode);
+      await _localNotifications.cancelAll();
     } catch (e) {
-      debugPrint('[FCM] cancel notification failed: $e');
+      debugPrint('[FCM] clearing notifications failed: $e');
+    }
+  }
+
+  /// A message deleted for everyone leaves its chat's notification too: the
+  /// running app heard of it.
+  static Future<void> messageDeleted(String serverId) async {
+    try {
+      final row = await _db?.messagesDao.getMessageByServerId(serverId);
+      if (row != null) await _updateChatNotification(row.conversationId);
+    } catch (e) {
+      debugPrint('[FCM] deleted message left in a notification: $e');
+    }
+  }
+
+  /// The same for an app that wasn't running: a push with only the ids. The
+  /// line goes at once. A wrong push must never cost a message, so what it
+  /// says is erased only when the server says so too.
+  @visibleForTesting
+  static Future<void> handleDeletedPush(Map<String, dynamic> data) async {
+    final messageId      = data['message_id'] as String?;
+    final conversationId = data['conversation_id'] as String?;
+    if (messageId == null || conversationId == null) return;
+    await _updateChatNotification(conversationId, remove: messageId);
+    await _eraseIfDeleted(messageId).timeout(_restWait, onTimeout: () {});
+  }
+
+  /// A text leaves nothing here to open. A photo's files are the app's to
+  /// remove, so its row waits for the next catch-up, as anything does that
+  /// the server doesn't confirm.
+  static Future<void> _eraseIfDeleted(String messageId) async {
+    AppDatabase? localDb;
+    try {
+      localDb = _db ?? AppDatabase();
+      final row = await localDb.messagesDao.getMessageByServerId(messageId);
+      if (row?.type != 'text') return;
+      final r = await _fetchMessage(messageId);
+      if (r == null || !r.getBoolValue('is_deleted_for_everyone')) return;
+      await IngestBoundary(
+        db: localDb,
+        epoch: () => 0,
+        authValid: () => true,
+      ).commit(IngestBatch(tombstones: [messageId]), IngestSource.push);
+    } catch (e) {
+      debugPrint('[FCM] deletion not confirmed: $e');
+    } finally {
+      if (_db == null && localDb != null) await localDb.close();
     }
   }
 
@@ -526,32 +687,39 @@ class FcmService {
     }
   }
 
-  static Future<void> _cacheMessageBackground(
+  /// The message as the server has it, or null when nobody is signed in.
+  /// Throws when no answer comes, and for a 404.
+  static Future<RecordModel?> _fetchMessage(String messageId) async {
+    final token = await (_storage ?? SecureStorageService()).getAuthToken();
+    if (token == null || token.isEmpty) return null;
+    final pb = PocketBase(AppConstants.baseUrl);
+    pb.authStore.save(token, null);
+    return _retryNetwork(() => pb.collection('messages').getOne(messageId));
+  }
+
+  /// True when the server says the message was deleted for everyone. A 404 is
+  /// not that: a dead sign-in gets one too.
+  static Future<bool> _cacheMessageBackground(
       String messageId, String conversationId) async {
     try {
       final localDb = _db ?? AppDatabase();
       final existing = await localDb.messagesDao.getMessageByServerId(messageId);
       if (existing != null) {
         if (_db == null) await localDb.close();
-        return;
+        return false;
       }
       // We can only store the ciphertext row here (no key material in bg
       // isolate); the app decrypts on next open via reconciliation. Storing
       // the row guarantees the message exists locally the moment the app opens.
-      final localStorage = _storage ?? SecureStorageService();
-      String? token = await localStorage.getAuthToken();
-      if (token == null || token.isEmpty) {
+      final r = await _fetchMessage(messageId);
+      if (r == null) {
         if (_db == null) await localDb.close();
-        return;
+        return false;
       }
-      final pb = PocketBase(AppConstants.baseUrl);
-      pb.authStore.save(token, null);
-      final r = await _retryNetwork(
-          () => pb.collection('messages').getOne(messageId));
       // B1: never write a deleted message's ciphertext back to the phone.
       if (r.getBoolValue('is_deleted_for_everyone')) {
         if (_db == null) await localDb.close();
-        return;
+        return true;
       }
       // Keyed on serverId (unique index): when the main isolate already
       // cached this message under a UUID, this updates that row instead of
@@ -561,6 +729,7 @@ class FcmService {
     } catch (e) {
       debugPrint('[FCM] bg cache message error: $e');
     }
+    return false;
   }
 
   /// The row a push saves. The next catch-up starts after it, so a field left
@@ -703,13 +872,6 @@ class FcmService {
       };
     }
     switch (type) {
-      case 'new_message':
-        final senderName = (data['sender_name'] as String?)?.trim();
-        final preview = (data['preview'] as String?)?.trim();
-        return (
-          senderName != null && senderName.isNotEmpty ? senderName : 'New message',
-          preview != null && preview.isNotEmpty ? preview : 'Sent you a message',
-        );
       case 'friend_request':
         final fromName = (data['from_user_name'] as String?)?.trim();
         return (
@@ -729,8 +891,77 @@ class FcmService {
               : 'You were invited to $groupName',
         );
       default:
-        return ('New message', 'Sent you a message');
+        // Only when the phone's own data can't be read; the chat's name and
+        // the kind come from [notificationLines] otherwise.
+        return (_senderName(data), conversationPreviewLabel('text'));
     }
+  }
+
+  static String _senderName(Map data) {
+    final name = (data['sender_name'] as String?)?.trim() ?? '';
+    return name.isEmpty ? 'Someone' : name;
+  }
+
+  /// What a chat's notification says for [messages], oldest first: one line
+  /// per message, the same kind in a row from one person as a number, an album
+  /// as one line. [rows] are the cached rows by server id; a message without
+  /// one is a plain new message. [texts], by server id, are the messages that
+  /// may show themselves. Deleted messages and group news say nothing.
+  @visibleForTesting
+  static List<NotificationLine> notificationLines(
+    List<PushedMessage> messages,
+    Map<String, MessagesTableData> rows, {
+    Map<String, String> texts = const {},
+  }) {
+    final lines = <({PushedMessage from, DateTime? at, String? album, String? own, List<String> types})>[];
+    for (final m in messages) {
+      final row = rows[m.id];
+      if (row != null &&
+          (row.type == 'system' ||
+              row.isDeletedForEveryone ||
+              row.isDeletedForMe)) {
+        continue;
+      }
+      final type = row?.type ?? 'text';
+      final album = row?.albumId;
+      final own = texts[m.id];
+      final same = album != null
+          ? lines.where((l) => l.album == album).firstOrNull
+          : lines.lastOrNull;
+      if (same != null &&
+          own == null &&
+          same.own == null &&
+          same.from.senderId == m.senderId &&
+          same.album == album &&
+          (album != null ||
+              conversationPreviewLabel(same.types.first) ==
+                  conversationPreviewLabel(type))) {
+        same.types.add(type);
+      } else {
+        lines.add((
+          from: m,
+          at: row?.createdAt,
+          album: album,
+          own: own,
+          types: [type],
+        ));
+      }
+    }
+    return [
+      for (final l in lines)
+        (
+          from: l.from,
+          at: l.at,
+          own: l.own != null,
+          text: l.own ??
+              switch ((l.types.length, l.album)) {
+                (1, _) => conversationPreviewLabel(l.types.first),
+                (_, String()) => albumTypesLabel(l.types),
+                (final n, _) =>
+                  '$n ${conversationPreviewLabel(l.types.first).toLowerCase()}s',
+              },
+        ),
+    ];
   }
 
   static Future<bool> _hideNames() async {
@@ -751,86 +982,230 @@ class FcmService {
     }
   }
 
-  static Future<void> _showMessageNotification(Map<String, dynamic> data) async {
+  /// Requests and invites name people too.
+  static Future<bool> _noNames() async {
+    if (await _hideNames()) return true;
+    AppDatabase? localDb;
     try {
-      await _ensureNotifications();
-      final (title, body) = notificationText(
-        type: 'new_message',
-        data: data,
-        hideNames: await _hideNames(),
-      );
-      await _localNotifications.show(
-        (data['conversation_id'] as String? ?? '').hashCode,
-        title,
-        body,
-        NotificationDetails(
-          android: AndroidNotificationDetails(
-            _msgChannelId, _msgChannelName,
-            importance: Importance.high,
-            priority:   Priority.high,
-          ),
-        ),
-        payload: 'chat:${data['conversation_id']}',
-      );
-    } catch (e) {
-      debugPrint('[FCM] showMessageNotification: $e');
+      localDb = _db ?? AppDatabase();
+      return await _chosen(localDb) == NotificationDetail.nothing;
+    } catch (_) {
+      return true;
+    } finally {
+      if (_db == null && localDb != null) await localDb.close();
     }
   }
 
-  static Future<void> _showFriendRequestNotification(
-      Map<String, dynamic> data) async {
+  /// The texts a chat's notification shows now, by message id. It is the only
+  /// place that keeps them.
+  static Future<Map<String, String>> _shownTexts(int id) async {
+    final style = await _localNotifications
+        .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>()
+        ?.getActiveNotificationMessagingStyle(id);
+    return {
+      for (final m in style?.messages ?? const <Message>[])
+        ?m.person?.uri: m.text,
+    };
+  }
+
+  /// What notifications may show has changed: the ones in the tray follow,
+  /// without a sound.
+  static Future<void> redrawNotifications() async {
+    const prefix = 'notification_';
+    try {
+      final chats = await _db?.settingsDao.watchPrefix(prefix).first;
+      for (final key in chats?.keys ?? const <String>[]) {
+        await _updateChatNotification(key.substring(prefix.length));
+      }
+    } catch (e) {
+      debugPrint('[FCM] redraw failed: $e');
+    }
+  }
+
+  /// One change to a chat's notification at a time: each builds on what the
+  /// last one shows.
+  static final _tray = SerialPerKey();
+
+  /// Draws a chat's notification again: with [add], a message that just came
+  /// (this one may ring), or without a sound after [remove] or a change to a
+  /// message it already stands for. Swiped away, it starts over with [add].
+  /// [texts]: what was just opened, by message id.
+  static Future<void> _updateChatNotification(
+    String conversationId, {
+    PushedMessage? add,
+    String? remove,
+    Map<String, String> texts = const {},
+  }) =>
+      _tray.run(conversationId, () async {
+        try {
+          if (conversationId == activeConversationId) return; // on screen
+          await _ensureNotifications();
+          final id = conversationId.hashCode;
+          final showing = (await _localNotifications.getActiveNotifications())
+              .any((n) => n.id == id);
+          if (add == null && !showing) return;
+
+          // Until the phone's own choice is read, no name.
+          var detail = NotificationDetail.nothing;
+          var title = add?.name ?? '';
+          var lines = <NotificationLine>[
+            if (add != null)
+              (
+                from: add,
+                text: conversationPreviewLabel('text'),
+                at: null,
+                own: false,
+              ),
+          ];
+          var isGroup = false;
+          var quiet = add == null;
+          final db = _db ?? AppDatabase();
+          try {
+            // Which messages the shown notification stands for. Android
+            // doesn't give it back, and sign-out empties this table.
+            final key = 'notification_$conversationId';
+            final before = showing
+                ? decodePushed(await db.settingsDao.getSetting(key))
+                : const <PushedMessage>[];
+            if (add == null && before.isEmpty) return; // an older build's
+            final messages = [
+              for (final m in before)
+                if (m.id != remove && m.id != add?.id) m,
+              ?add,
+            ];
+            final rows = {
+              for (final r in await db.messagesDao
+                  .getMessagesByServerIds([for (final m in messages) m.id]))
+                r.serverId!: r,
+            };
+            if (add != null && notificationLines([add], rows).isEmpty) {
+              return; // group news, or deleted already: no sound for it
+            }
+            final chat =
+                await db.conversationsDao.getConversationById(conversationId);
+            detail = await _detail(db, chat, rows.values);
+            lines = notificationLines(messages, rows, texts: {
+              if (detail == NotificationDetail.message) ...{
+                if (showing) ...await _shownTexts(id),
+                ...texts,
+              },
+            });
+            await db.settingsDao.setSetting(key, encodePushed(messages));
+            // An album is one push per photo: only the first one rings.
+            final album = rows[add?.id]?.albumId;
+            quiet = quiet ||
+                album != null &&
+                    before.any((m) =>
+                        m.id != add.id && rows[m.id]?.albumId == album);
+            isGroup = chat?.type == 'group';
+            final name = chat?.name?.trim() ?? '';
+            if (isGroup) {
+              title = name.isEmpty ? 'Group' : name;
+            } else if (lines.isNotEmpty) {
+              title = lines.last.from.name;
+            }
+          } catch (e) {
+            // Never lose a notification: [add] shows as a plain new message.
+            debugPrint('[FCM] notification lines failed: ${e.runtimeType}');
+            if (add == null) return;
+          } finally {
+            if (_db == null) await db.close();
+          }
+
+          if (lines.isEmpty) {
+            if (showing) await _localNotifications.cancel(id);
+            return;
+          }
+          final last = lines.last;
+          var body = isGroup ? '${last.from.name}: ${last.text}' : last.text;
+          final nothing = detail == NotificationDetail.nothing;
+          if (nothing) {
+            (title, body) = notificationText(
+                type: 'new_message', data: const {}, hideNames: true);
+          }
+          await _localNotifications.show(
+            id,
+            title,
+            body,
+            NotificationDetails(
+              android: AndroidNotificationDetails(
+                _msgChannelId, _msgChannelName,
+                importance: Importance.high,
+                priority:   Priority.high,
+                onlyAlertOnce: quiet,
+                styleInformation: nothing
+                    ? null
+                    : MessagingStyleInformation(
+                        const Person(name: 'You'),
+                        conversationTitle: isGroup ? title : null,
+                        groupConversation: isGroup,
+                        messages: [
+                          for (final l in lines)
+                            Message(
+                              l.text,
+                              l.at ?? DateTime.now(),
+                              Person(
+                                key: l.from.senderId,
+                                name: l.from.name,
+                                // Finds the text again: [_shownTexts].
+                                uri: l.own ? l.from.id : null,
+                              ),
+                            ),
+                        ],
+                      ),
+              ),
+            ),
+            payload: 'chat:$conversationId',
+          );
+        } catch (e) {
+          debugPrint('[FCM] chat notification: $e');
+        }
+      });
+
+  static String encodePushed(List<PushedMessage> messages) =>
+      jsonEncode([for (final m in messages) [m.id, m.senderId, m.name]]);
+
+  static List<PushedMessage> decodePushed(String? raw) => [
+        if (raw != null)
+          for (final m in jsonDecode(raw) as List)
+            (
+              id: m[0] as String,
+              senderId: m[1] as String,
+              name: m[2] as String,
+            ),
+      ];
+
+  /// A friend request or a group invite. Safe in the background isolate:
+  /// touches no repository/PB.
+  @visibleForTesting
+  static Future<void> showRequest(Map<String, dynamic> data) async {
     try {
       await _ensureNotifications();
+      final type = data['type'] as String;
       final (title, body) = notificationText(
-        type: 'friend_request',
+        type: type,
         data: data,
-        hideNames: await _hideNames(),
+        hideNames: await _noNames(),
       );
+      final id = type == 'group_invite'
+          ? data['invite_id'] as String? ?? 'inv'
+          : data['request_id'] as String? ?? 'req';
       await _localNotifications.show(
-        (data['request_id'] as String? ?? 'req').hashCode,
+        id.hashCode,
         title,
         body,
-        NotificationDetails(
+        const NotificationDetails(
           android: AndroidNotificationDetails(
             _reqChannelId, _reqChannelName,
             importance: Importance.defaultImportance,
             priority:   Priority.defaultPriority,
           ),
         ),
-        payload: 'friend_requests',
+        payload: 'friend_requests', // both are on the Requests screen
       );
     } catch (e) {
-      debugPrint('[FCM] showFriendRequestNotification: $e');
-    }
-  }
-
-  /// Local-only notification for group invites. Safe in the background
-  /// isolate: touches no repository/PB — pure local-notifications show,
-  /// exactly like [_showFriendRequestNotification].
-  static Future<void> _showGroupInviteNotification(
-      Map<String, dynamic> data) async {
-    try {
-      await _ensureNotifications();
-      final (title, body) = notificationText(
-        type: 'group_invite',
-        data: data,
-        hideNames: await _hideNames(),
-      );
-      await _localNotifications.show(
-        (data['invite_id'] as String? ?? 'inv').hashCode,
-        title,
-        body,
-        NotificationDetails(
-          android: AndroidNotificationDetails(
-            _reqChannelId, _reqChannelName,
-            importance: Importance.defaultImportance,
-            priority:   Priority.defaultPriority,
-          ),
-        ),
-        payload: 'friend_requests', // same Requests screen as friend_request
-      );
-    } catch (e) {
-      debugPrint('[FCM] showGroupInviteNotification: $e');
+      debugPrint('[FCM] showRequest: $e');
     }
   }
 }

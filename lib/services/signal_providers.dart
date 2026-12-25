@@ -69,6 +69,7 @@ final sessionServiceProvider = Provider<SessionService>((ref) {
       if (row != null) await identity.applyRow(row);
       return row;
     },
+    serverNow: () => client().serverClock.now,
   );
 });
 

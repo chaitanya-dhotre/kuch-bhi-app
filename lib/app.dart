@@ -16,6 +16,7 @@ import 'features/app_lock/lock_overlay.dart';
 import 'features/settings/providers/font_provider.dart';
 import 'features/settings/providers/theme_provider.dart';
 import 'infrastructure/repositories/message_repository_impl.dart';
+import 'services/fcm_service.dart';
 import 'services/history_backup_service.dart';
 import 'services/presence_service.dart';
 import 'services/sending_service.dart';
@@ -154,6 +155,11 @@ class _KuchBhiAppState extends ConsumerState<KuchBhiApp>
         ref.read(appLockProvider.notifier).readConfig();
       }
     });
+    // "Hide names" also counts for what is in the notification shade already.
+    ref.listen(
+      appLockProvider.select((lock) => lock.config?.hideNames ?? false),
+      (_, _) => unawaited(FcmService.redrawNotifications()),
+    );
     final router = ref.watch(appRouterProvider);
     final themeMode = ref.watch(themeModeProvider).valueOrNull ??
         AppThemeMode.system;

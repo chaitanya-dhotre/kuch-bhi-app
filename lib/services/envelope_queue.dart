@@ -57,6 +57,7 @@ class EnvelopeQueue {
     this.sessions,
     this.senderKeys,
     this.myId,
+    this.backupStillBrings,
   })  : _db = db,
         _keys = keys,
         _enc = enc,
@@ -83,6 +84,10 @@ class EnvelopeQueue {
   /// wait as `scheme_too_new`.
   final SenderKeyService? senderKeys;
   final Future<String?> Function()? myId;
+
+  /// After a sign-in, until the history backup is restored: when this phone
+  /// signed out. Messages from before that aren't asked for yet.
+  final Future<DateTime?> Function()? backupStillBrings;
 
   Future<void>? _running;
   bool _again = false;
@@ -115,6 +120,7 @@ class EnvelopeQueue {
 
   Future<void> _pass() async {
     final epoch = _epoch();
+    sessions?.holdBefore = await backupStillBrings?.call();
     final rows = await _db.messagesDao.envelopeQueueRows();
     final ready = <String>[];
     final asked = <String>{};
@@ -182,31 +188,28 @@ class EnvelopeQueue {
     await _write(row, r.state, r.reason);
     if (r.reason == DecryptReason.noSession ||
         r.reason == DecryptReason.invalidPrekey) {
-      unawaited(sessions!.requestResend(row.senderId, id, row.conversationId));
+      unawaited(sessions!.requestResend(row.senderId, id, row.conversationId,
+          sent: row.createdAt));
     }
     return false;
   }
 
-  /// §3 step 2 for scheme 3: the sender key, the head, then one
-  /// transaction for the content and media keys, the floor and the state.
+  /// §3 step 2 for scheme 3: the head, then one transaction for the sender
+  /// key, the content and media keys, the floor and the state.
   Future<bool> _openScheme3(MessagesTableData row, String? me) async {
     if (row.senderId == me) {
       await _write(row, 'key_missing', DecryptReason.contentKeyLost);
       return false;
     }
-    final r = await senderKeys!.open(row);
-    final p = r.payload;
-    if (p == null) {
-      await _write(row, r.state, r.reason);
-      return false;
-    }
-    transactions++;
-    await _db.transaction(() async {
+    final r = await senderKeys!.open(row, commit: (p) async {
+      transactions++;
       await _storeKeys(row.serverId!, p);
       await _db.chatFloors.raise(row.conversationId, 3, row.createdAt.millisecondsSinceEpoch);
       await _db.messagesDao.setDecryptVerdict(row.localId, 'ready', null);
     });
-    return true;
+    if (r.payload != null) return true;
+    await _write(row, r.state, r.reason);
+    return false;
   }
 
   Future<void> _write(MessagesTableData row, String state, String? reason) async {

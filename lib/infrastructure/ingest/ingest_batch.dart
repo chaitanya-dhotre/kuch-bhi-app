@@ -4,7 +4,7 @@ import '../../../data/local/database/app_database.dart';
 /// `drain-ack`). Pure metadata — identical batches write identically
 /// regardless of source (Task 6 test 1 commits the same batch under `sse`
 /// and `fetch`); the tag rides along for logs and future per-source policy.
-enum IngestSource { sse, fetch, drainAck }
+enum IngestSource { sse, fetch, drainAck, push }
 
 /// One message row to upsert (keyed by server id) inside a boundary
 /// commit. The repo keeps record parsing, decrypt and flag preservation

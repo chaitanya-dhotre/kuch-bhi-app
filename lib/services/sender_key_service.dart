@@ -195,14 +195,17 @@ class SenderKeyService {
     final missing = <String>[];
     for (final e in (await chain.recipients(conversation)).entries) {
       if (done.contains(e.key)) continue;
+      final open = await signal.getSession(e.key) != null;
+      final bundle = open ? null : await sessions.bundleFor(e.key);
+      // After the fetch, which may have moved the pin.
       final pin = await db.contactKeys.pinnedIdentity(e.key);
       final viaPin = pin != null && pin.identityKey == e.value.ik;
-      if (!viaPin || await sessions.bundleFor(e.key) == null && await signal.getSession(e.key) == null) {
+      if (!viaPin || !open && bundle == null) {
         missing.add(e.key);
         continue;
       }
       try {
-        final sealed = await sessions.seal(e.key, body);
+        final sealed = await sessions.seal(e.key, body, bundle: bundle);
         await sessions.server.create(
           recipient: e.key,
           conversation: conversation,
@@ -248,76 +251,117 @@ class SenderKeyService {
           await signal.putSenderKey(env.conversation, env.sender, dist, rec.bytes);
           return true;
         });
-    if (r.state == 'ready') onKeyArrived?.call();
+    if (r.state == 'ready') {
+      onKeyArrived?.call();
+    } else {
+      debugPrint("[SenderKey] a member's new key did not open: ${r.reason}");
+    }
     return r.state == 'ready';
   }
 
-  /// Opens one scheme-3 row: the sender must be a member at the head the
-  /// message carries; an unknown head fetches the chain and holds the row
-  /// as `chain_behind` (never a fork, R2-M11).
-  Future<GroupOpen> open(MessagesTableData row) async {
-    final id = row.serverId!;
+  /// Opens one scheme-3 row on a copy of the sender's key, saves nothing.
+  Future<({GroupOpen open, String? dist, SenderKeyRecord? record})> _decrypt(
+      MessagesTableData row) async {
+    ({GroupOpen open, String? dist, SenderKeyRecord? record}) not(String st, String r) =>
+        (open: GroupOpen.not(st, r), dist: null, record: null);
     final conversation = row.conversationId;
     final sender = row.senderId;
     final List<int> ct;
     try {
       ct = base64.decode(row.envelope!);
     } catch (_) {
-      return const GroupOpen.not('failed', DecryptReason.badEnvelope);
+      return not('failed', DecryptReason.badEnvelope);
     }
     final rows = await db.customSelect(
       'SELECT distribution_id FROM sig_sender_keys WHERE conversation = ? AND sender = ? '
       'ORDER BY is_current DESC, created_at DESC',
       variables: [Variable.withString(conversation), Variable.withString(sender)],
     ).get();
-    ({Uint8List payload, SenderKeyRecord record})? out;
-    String? dist;
     for (final r in rows) {
       final d = r.read<String>('distribution_id');
       final rec = await signal.getSenderKey(conversation, sender, d);
       if (rec == null) continue;
+      final ({Uint8List payload, SenderKeyRecord record}) out;
       try {
         out = _crypto.groupDecrypt(sender, SenderKeyRecord(rec), Uint8List.fromList(ct));
-        dist = d;
-        break;
       } on KbCryptoException catch (e) {
         if (e.code == KbCode.duplicate) {
-          return const GroupOpen.not('key_missing', DecryptReason.contentKeyLost);
+          return not('key_missing', DecryptReason.contentKeyLost);
+        }
+        continue;
+      }
+      try {
+        final p = InnerPayload.decode(out.payload,
+            expectId: row.serverId!, expectChat: conversation);
+        if (p.head == null) return not('failed', DecryptReason.badPayload);
+        return (open: GroupOpen.ok(p), dist: d, record: out.record);
+      } catch (_) {
+        return not('failed', DecryptReason.badPayload);
+      }
+    }
+    return not('pending', DecryptReason.noSenderKey);
+  }
+
+  /// The sender must be a member at the head the message carries.
+  static GroupOpen _atHead(ChainView v, String sender, InnerPayload p) {
+    final members = v.membersAt[p.head!.hash];
+    if (members == null) {
+      return const GroupOpen.not('pending', DecryptReason.chainBehind);
+    }
+    return members.contains(sender)
+        ? GroupOpen.ok(p)
+        : const GroupOpen.not('failed', DecryptReason.badPayload);
+  }
+
+  /// [open] for a notification's text: the same checks on a copy. It saves
+  /// nothing, asks nobody, fetches nothing and starts no timer.
+  Future<GroupOpen> openCopy(MessagesTableData row) async {
+    final r = (await _decrypt(row)).open;
+    final p = r.payload;
+    return p == null
+        ? r
+        : _atHead(await chain.view(row.conversationId), row.senderId, p);
+  }
+
+  /// Opens one scheme-3 row: the sender must be a member at the head the
+  /// message carries; an unknown head fetches the chain and holds the row
+  /// as `chain_behind` (never a fork, R2-M11). [commit] saves the message's
+  /// own key in the transaction that moves the sender key on: with only one
+  /// of the two saved, the message can never be opened again.
+  Future<GroupOpen> open(
+    MessagesTableData row, {
+    required Future<void> Function(InnerPayload payload) commit,
+  }) async {
+    final conversation = row.conversationId;
+    final sender = row.senderId;
+    final out = await _decrypt(row);
+    final p = out.open.payload;
+    if (p == null) {
+      if (out.open.reason == DecryptReason.noSenderKey) {
+        final waited = _nowMs() - row.createdAt.millisecondsSinceEpoch;
+        if (waited > noSenderKeyWait.inMilliseconds) {
+          unawaited(sessions.requestResend(sender, row.serverId!, conversation, sent: row.createdAt));
+        } else {
+          Timer(noSenderKeyWait - Duration(milliseconds: max(0, waited)), () => onKeyArrived?.call());
         }
       }
+      return out.open;
     }
-    if (out == null) {
-      final waited = _nowMs() - row.createdAt.millisecondsSinceEpoch;
-      if (waited > noSenderKeyWait.inMilliseconds) {
-        unawaited(sessions.requestResend(sender, id, conversation));
-      } else {
-        Timer(noSenderKeyWait - Duration(milliseconds: max(0, waited)), () => onKeyArrived?.call());
-      }
-      return const GroupOpen.not('pending', DecryptReason.noSenderKey);
-    }
-    final InnerPayload p;
-    try {
-      p = InnerPayload.decode(out.payload, expectId: id, expectChat: conversation);
-    } catch (_) {
-      return const GroupOpen.not('failed', DecryptReason.badPayload);
-    }
-    final head = p.head;
-    if (head == null) return const GroupOpen.not('failed', DecryptReason.badPayload);
     var v = await chain.view(conversation);
-    if (!v.knows(head.hash)) {
-      if (head.seq > v.state.seq) _behind.add(conversation);
+    if (!v.knows(p.head!.hash)) {
+      if (p.head!.seq > v.state.seq) _behind.add(conversation);
       try {
         v = await chain.sync(conversation);
       } catch (_) {}
-      if (!v.knows(head.hash)) {
-        return const GroupOpen.not('pending', DecryptReason.chainBehind);
-      }
     }
-    if (v.membersAt[head.hash]?.contains(sender) != true) {
-      return const GroupOpen.not('failed', DecryptReason.badPayload);
+    final r = _atHead(v, sender, p);
+    if (r.payload != null) {
+      await db.transaction(() async {
+        await signal.putSenderKey(conversation, sender, out.dist!, out.record!.bytes);
+        await commit(p);
+      });
     }
-    await signal.putSenderKey(conversation, sender, dist!, out.record.bytes);
-    return GroupOpen.ok(p);
+    return r;
   }
 
   /// The head this phone's next group message carries.
@@ -344,10 +388,17 @@ class SenderKeyService {
   }
 
   /// A `resend_request` with an empty `msg`: the requester signed in again
-  /// and lost every sender key (D5). A current member gets a new key.
+  /// and lost every sender key and 1:1 session (D5). A current member gets a
+  /// new key, over a new session.
   Future<void> onKeyRequest(EnvelopeRow env) async {
     final s = (await chain.view(env.conversation)).state;
-    if (s.isMember(env.sender)) await newSenderKey(env.conversation);
+    if (!s.isMember(env.sender)) return;
+    try {
+      await sessions.restartSession(env.sender);
+    } catch (e) {
+      debugPrint('[SenderKey] new session failed: $e');
+    }
+    await newSenderKey(env.conversation);
   }
 
   /// After a sign-in (D5): one empty request per group, to each member.

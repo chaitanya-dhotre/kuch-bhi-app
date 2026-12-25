@@ -4,7 +4,7 @@ import 'dart:isolate';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:drift/drift.dart'
-    show BooleanExpressionOperators, Value, Variable;
+    show BooleanExpressionOperators, Value;
 import 'package:flutter/foundation.dart';
 
 import '../constants/app_strings.dart' show kRemovedFromGroupCopy;
@@ -101,29 +101,30 @@ class DecryptPass {
 
   Future<int> requeueNewSchemesOnce() async {
     var moved = 0;
-    for (var n = 1; n <= kMaxReadableScheme; n++) {
-      final key = 'requeued_scheme_$n';
+    for (final (key, rows) in [
+      for (var n = 1; n <= kMaxReadableScheme; n++)
+        (
+          'requeued_scheme_$n',
+          "scheme = $n AND (decrypt_state = 'failed' OR "
+              "decrypt_reason = '${DecryptReason.schemeTooNew}')",
+        ),
+      // Builds 5 to 8 never asked again for a 1:1 message sealed on a session
+      // lost at a sign-out.
+      (
+        'requeued_lost_session',
+        "scheme = 2 AND decrypt_state = 'failed' AND "
+            "decrypt_reason = '${DecryptReason.badEnvelope}'",
+      ),
+    ]) {
       if (await _db.settingsDao.getSetting(key) != null) continue;
       // An update always re-emits watchers: count first.
       final waiting = await _db
-          .customSelect(
-            'SELECT COUNT(*) AS n FROM messages_table WHERE scheme = ? AND '
-            "(decrypt_state = 'failed' OR decrypt_reason = ?)",
-            variables: [
-              Variable.withInt(n),
-              Variable.withString(DecryptReason.schemeTooNew),
-            ],
-          )
+          .customSelect('SELECT COUNT(*) AS n FROM messages_table WHERE $rows')
           .getSingle();
       if (waiting.read<int>('n') > 0) {
         moved += await _db.customUpdate(
           "UPDATE messages_table SET decrypt_state = 'pending', "
-          'decrypt_reason = NULL WHERE scheme = ? AND '
-          "(decrypt_state = 'failed' OR decrypt_reason = ?)",
-          variables: [
-            Variable.withInt(n),
-            Variable.withString(DecryptReason.schemeTooNew),
-          ],
+          'decrypt_reason = NULL WHERE $rows',
           updates: {_db.messagesTable},
         );
       }

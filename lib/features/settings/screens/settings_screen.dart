@@ -18,6 +18,7 @@ import '../widgets/account_email_group.dart';
 import '../widgets/chat_rows.dart';
 import '../widgets/font_choice_group.dart';
 import '../widgets/notifications_status_row.dart';
+import '../widgets/show_in_notifications_row.dart';
 import '../widgets/theme_mode_group.dart';
 
 class SettingsScreen extends ConsumerWidget {
@@ -45,6 +46,8 @@ class SettingsScreen extends ConsumerWidget {
             const FontChoiceGroup(),
             const SectionHeader('Notifications'),
             const NotificationsStatusRow(),
+            const SizedBox(height: 12),
+            const SettingsGroup(children: [ShowInNotificationsRow()]),
             const SectionHeader('Privacy'),
             SettingsGroup(children: [
               SettingsTile(

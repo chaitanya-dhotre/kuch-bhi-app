@@ -60,9 +60,15 @@ const kDeviceSealedState = 'device_sealed';
 /// Owner of [kDeviceKeySlot] — resolves, and if needed lazily creates, the
 /// device-local outbox key.
 class DeviceKeyStore {
-  DeviceKeyStore(this._storage);
+  DeviceKeyStore(this._storage) : _readOnly = false;
+
+  /// For a notification's text: opens what is sealed, never makes the key and
+  /// never seals. Every table of keys is sealed, so whatever is built on this
+  /// one can't save any.
+  DeviceKeyStore.readOnly(this._storage) : _readOnly = true;
 
   final SecureStorageService _storage;
+  final bool _readOnly;
 
   /// True when [resolve] GENERATED the key here (slot missing or malformed):
   /// rows sealed under a previous key are undecryptable.
@@ -79,6 +85,7 @@ class DeviceKeyStore {
   Future<List<int>> resolve() async {
     final stored = _decode(await _storage.read(key: kDeviceKeySlot));
     if (stored != null) return stored;
+    if (_readOnly) throw StateError('no device key');
     return _making[_storage] ??=
         _make().whenComplete(() => _making[_storage] = null);
   }
@@ -119,6 +126,7 @@ class DeviceKeyStore {
 
   /// Seals [plain] under the device key: nonce (12) ‖ ciphertext ‖ MAC (16).
   Future<Uint8List> seal(List<int> plain) async {
+    if (_readOnly) throw StateError('a read-only store seals nothing');
     final key = await _aes.newSecretKeyFromBytes(await resolve());
     final box = await _aes.encrypt(plain, secretKey: key);
     return Uint8List.fromList([...box.nonce, ...box.cipherText, ...box.mac.bytes]);

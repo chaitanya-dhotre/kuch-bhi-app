@@ -58,9 +58,30 @@ fn bad_bundle_signature_is_minus_7() {
     let r = call(
         kb_session_start,
         Out::default().field(&a.pair).u32(a.reg).field(b"bob000000000bbb").field(&b.public).u32(b.reg)
-            .u32(7).field(&p[2]).field(&p[3]).u32(9).field(&p[4]).field(&p[5]),
+            .u32(7).field(&p[2]).field(&p[3]).u32(9).field(&p[4]).field(&p[5]).field(&[]),
     );
     assert_eq!(r.unwrap_err(), BAD_SIGNATURE);
+}
+
+#[test]
+fn a_session_started_on_top_keeps_opening_the_old_one() {
+    let (a, b) = (Party::new("alice00000000aa"), Party::new("bob000000000bbb"));
+    // Bob starts one that Alice opens; he hasn't heard from her on it yet.
+    let (_, m1, b_s) = b.encrypt(&a, &b.start(&a), b"d1");
+    let d = a.decrypt(&b, Some(&b.public), None, &[], 3, &m1).unwrap();
+    let (a_old, seen) = (d[1].clone(), d[2].clone());
+
+    let a_new = a.start_on(&b, Some(&a_old));
+    let (t, m2, _) = a.encrypt(&b, &a_new, b"hand-over");
+    assert_eq!(t, 3, "a first message, to the prekeys Bob has now");
+    assert_eq!(b.decrypt(&a, Some(&a.public), Some(&b_s), &[], 3, &m2).unwrap()[0], b"hand-over");
+    // Bob's next one, still on his own session.
+    let (_, m3, _) = b.encrypt(&a, &b_s, b"d2");
+    let d = a.decrypt(&b, Some(&b.public), Some(&a_new), &[seen.clone()], 3, &m3).unwrap();
+    assert_eq!(d[0], b"d2");
+    // Without the old record it is refused: its base key was already seen.
+    let r = a.decrypt(&b, Some(&b.public), Some(&a.start(&b)), &[seen], 3, &m3);
+    assert_eq!(r.unwrap_err(), INVALID_PREKEY);
 }
 
 #[test]

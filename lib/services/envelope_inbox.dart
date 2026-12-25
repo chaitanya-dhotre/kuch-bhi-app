@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:pocketbase/pocketbase.dart' show ClientException;
 
 import 'sender_key_service.dart';
 import 'session_service.dart';
@@ -61,8 +62,13 @@ class EnvelopeInbox {
         case 'resend_request':
           try {
             await sessions.answerResend(env);
+          } on ClientException catch (e) {
+            debugPrint('[Inbox] resend answer failed: $e');
+            // Offline, or the server is busy: the request stays for the next
+            // pass. Deleted, its message waits until the requester's next run.
+            final code = e.statusCode;
+            if (code == 0 || code == 429 || code >= 500) continue;
           } catch (e) {
-            // No bundle, offline: the requester asks again on its next run.
             debugPrint('[Inbox] resend answer failed: $e');
           }
         case 'resend':

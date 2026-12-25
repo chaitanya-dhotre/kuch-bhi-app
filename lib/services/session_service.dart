@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -14,6 +15,10 @@ import '../data/local/database/content_key_store.dart';
 import '../data/local/database/signal_store.dart';
 import 'envelope_queue.dart' show DecryptReason;
 import 'identity_service.dart';
+
+/// When this phone last signed out (ms): the history backup may bring back
+/// the keys of messages from before it, never of later ones.
+const kSignedOutAt = 'signed_out_at';
 
 /// Direct envelopes on the server (§4 `envelopes`), so tests use a fake.
 abstract interface class EnvelopeServer {
@@ -49,6 +54,19 @@ class PbEnvelopeServer implements EnvelopeServer {
   final Future<String?> Function() _me;
   RecordService get _col => _client().pb.collection('envelopes');
 
+  /// The server takes 20 new envelopes in 5 seconds from one address, and two
+  /// phones on one Wi-Fi share that. So 10: each one waits until the tenth
+  /// before it is 5 seconds old.
+  final _turns = Queue.of(List.filled(10, Future<void>.value()));
+
+  Future<void> _turn() async {
+    final before = _turns.removeFirst();
+    final mine = Completer<void>();
+    _turns.add(mine.future);
+    await before;
+    Timer(const Duration(seconds: 5), mine.complete);
+  }
+
   @override
   Future<List<EnvelopeRow>> list() async => [
     for (final r in await _col.getFullList(sort: 'created'))
@@ -67,13 +85,16 @@ class PbEnvelopeServer implements EnvelopeServer {
     required String conversation,
     required String kind,
     required String body,
-  }) async => _col.create(body: {
-    'recipient': recipient,
-    'sender': await _me(),
-    'conversation': conversation,
-    'kind': kind,
-    'body': body,
-  });
+  }) async {
+    await _turn();
+    await _col.create(body: {
+      'recipient': recipient,
+      'sender': await _me(),
+      'conversation': conversation,
+      'kind': kind,
+      'body': body,
+    });
+  }
 
   @override
   Future<void> delete(String id) => _col.delete(id);
@@ -96,6 +117,15 @@ class SessionOpen {
   final String? reason;
 }
 
+/// One scheme-2 envelope opened on a copy: what it says, and the state the
+/// chat has once this step is saved.
+typedef SessionStep = ({
+  Uint8List payload,
+  SessionRecord session,
+  SeenBaseKey? seen,
+  Uint8List peerIdentity,
+});
+
 /// Signal P4 (§3, §8): 1:1 sessions. One [SerialPerKey] slot per peer
 /// covers the FFI call and the Drift commit (the drain and the envelope
 /// queue share it), so two writers never touch one session at once.
@@ -109,8 +139,10 @@ class SessionService {
     required this.server,
     required Future<String?> Function() myId,
     Future<Map<String, dynamic>?> Function(String userId)? fetchBundle,
+    DateTime? Function()? serverNow,
   }) : _myId = myId,
-       _fetchBundle = fetchBundle;
+       _fetchBundle = fetchBundle,
+       _serverNow = serverNow;
 
   final AppDatabase db;
   final SignalStore signal;
@@ -119,12 +151,31 @@ class SessionService {
   final EnvelopeServer server;
   final Future<String?> Function() _myId;
   final Future<Map<String, dynamic>?> Function(String userId)? _fetchBundle;
+  final DateTime? Function()? _serverNow;
 
   final slots = SerialPerKey();
   KbCrypto get _crypto => identity.crypto;
 
-  /// Resend requests already sent this run, by record id.
+  /// Resend requests already sent since the sign-in, by record id.
   final _asked = <String>{};
+
+  /// One request after the other, so a key that comes meanwhile saves its own.
+  Future<void> _asks = Future.value();
+  int _signIn = 0;
+
+  @visibleForTesting
+  Future<void> get asksDone => _asks;
+
+  /// Messages sent before this aren't asked for yet: the history backup may
+  /// still bring their keys. Each pass of the envelope queue sets it.
+  DateTime? holdBefore;
+
+  /// Signed out: what still waits isn't asked for, and the next sign-in may
+  /// ask for everything again.
+  void stop() {
+    _signIn++;
+    _asked.clear();
+  }
 
   // ── Sending ──
 
@@ -133,15 +184,23 @@ class SessionService {
   /// unverified, or a quiet line), or no bundle, or a bundle whose identity
   /// key isn't the pin (§8 "Starting a session").
   Future<PeerBundle?> bundleFor(String peer) async {
-    final pin = await db.contactKeys.pinnedIdentity(peer);
+    var pin = await db.contactKeys.pinnedIdentity(peer);
     if (pin == null || pin.idState != IdState.pinned) return null;
-    var row = identity.bundleOf(peer);
-    if (row == null || row['identity_key'] != pin.identityKey) {
-      try {
-        row = await _fetchBundle?.call(peer) ?? row;
-      } catch (_) {}
+    // Always the server's current one: every sign-in of the friend replaces
+    // their prekeys, and a phone that slept then never hears of it. The last
+    // one seen is only for when the server can't be reached.
+    Map<String, dynamic>? row;
+    try {
+      row = await _fetchBundle?.call(peer);
+    } catch (_) {}
+    row ??= identity.bundleOf(peer);
+    pin = await db.contactKeys.pinnedIdentity(peer); // the fetch may move it
+    if (pin == null ||
+        pin.idState != IdState.pinned ||
+        row == null ||
+        row['identity_key'] != pin.identityKey) {
+      return null;
     }
-    if (row == null || row['identity_key'] != pin.identityKey) return null;
     try {
       return (
         identityKey: base64.decode(row['identity_key'] as String),
@@ -173,15 +232,13 @@ class SessionService {
     if (pin == null) throw StateError('no identity pinned for the peer');
     return slots.run(peer, () async {
       final existing = await signal.getSession(peer);
-      SessionRecord session;
-      if (existing != null) {
-        session = SessionRecord(existing);
-      } else {
+      Future<SessionRecord> start() async {
         final b = bundle ?? await bundleFor(peer);
         if (b == null) throw StateError('no bundle for the peer');
-        session = _crypto.sessionStart(me.pair, me.registrationId, peer, b);
+        return _start(me, peer, b, existing);
       }
-      final out = _crypto.sessionEncrypt(
+
+      encrypt(SessionRecord session) => _crypto.sessionEncrypt(
         me.pair,
         me.registrationId,
         peer,
@@ -189,9 +246,71 @@ class SessionService {
         session,
         payload,
       );
+      ({int type, Uint8List ciphertext, SessionRecord session}) out;
+      try {
+        out = encrypt(existing == null ? await start() : SessionRecord(existing));
+      } on KbCryptoException catch (e) {
+        if (e.code != KbCode.noSession) rethrow;
+        // libsignal took it out of use: the two phones were on different
+        // sessions, or the peer hasn't answered for 30 days.
+        out = encrypt(await start());
+      }
       await db.transaction(() => signal.putSession(peer, out.session.bytes));
       return base64.encode([out.type, ...out.ciphertext]);
     });
+  }
+
+  /// A session from [b], on top of [current]: libsignal keeps the old one for
+  /// what the peer still sends on it. Deleting it made their next message wait.
+  SessionRecord _start(
+    OwnIdentity me,
+    String peer,
+    PeerBundle b,
+    Uint8List? current,
+  ) => _crypto.sessionStart(
+    me.pair,
+    me.registrationId,
+    peer,
+    b,
+    current: current == null ? null : SessionRecord(current),
+  );
+
+  /// The last new session each peer asked for, this run: from which signed
+  /// prekey, and when (server time).
+  final _restarted = <String, ({String from, DateTime? at})>{};
+
+  /// A new session with [peer], who asked because they can't open ours. One
+  /// serves all they ask for in one go (a key per group, a resend per
+  /// message): libsignal keeps only 3 old ones, and they may still be writing
+  /// on the one from before. Another starts when they have new keys, after 10
+  /// minutes, or when the message they can't open was [sent] after the last
+  /// one: then they lost that one too.
+  Future<void> _restart(String peer, PeerBundle b, {DateTime? sent}) async {
+    final from = base64.encode(b.signedPublic);
+    final now = _serverNow?.call();
+    final last = _restarted[peer];
+    final at = last?.at;
+    if (last?.from == from &&
+        now != null &&
+        at != null &&
+        now.difference(at) < const Duration(minutes: 10) &&
+        (sent == null || sent.isBefore(at))) {
+      return;
+    }
+    await slots.run(peer, () async {
+      final me = await identity.own();
+      if (me == null) throw StateError('no identity on this phone');
+      final s = _start(me, peer, b, await signal.getSession(peer));
+      await db.transaction(() => signal.putSession(peer, s.bytes));
+    });
+    _restarted[peer] = (from: from, at: now);
+  }
+
+  /// [peer] signed in again and lost our session: the next message to them
+  /// goes over a new one, from their current keys.
+  Future<void> restartSession(String peer) async {
+    final b = await bundleFor(peer);
+    if (b != null) await _restart(peer, b);
   }
 
   // ── Receiving ──
@@ -223,18 +342,15 @@ class SessionService {
     return r.state == 'ready' ? SessionOpen.ok(r.value) : SessionOpen.not(r.state, r.reason);
   }
 
-  /// Opens one scheme-2 envelope from [peer] and hands its payload, decoded
-  /// by [decode], to [commit] with the peer's identity key, in the same
-  /// transaction that saves the session (P5: `sender_key` envelopes use it).
-  /// [decode] throwing is `bad_payload`; [commit] returning false too.
-  Future<({String state, String? reason, T? value})> openRaw<T>(
+  /// Checks one scheme-2 envelope from [peer] and opens it on a copy of the
+  /// saved session. Saves nothing: [openRaw] saves the step, a notification's
+  /// text throws it away.
+  Future<({String state, String? reason, SessionStep? step})> openCopy(
     String peer,
-    String envelope, {
-    required T Function(Uint8List payload) decode,
-    required Future<bool> Function(T value, Uint8List peerIdentity) commit,
-  }) async {
-    ({String state, String? reason, T? value}) not(String st, String r) =>
-        (state: st, reason: r, value: null);
+    String envelope,
+  ) async {
+    ({String state, String? reason, SessionStep? step}) not(String st, String r) =>
+        (state: st, reason: r, step: null);
     final pin = await db.contactKeys.get(peer);
     if (pin == null || !pin.hasIdentity) {
       return not('pending', DecryptReason.untrustedIdentity);
@@ -255,71 +371,96 @@ class SessionService {
     } catch (_) {
       return not('failed', DecryptReason.badEnvelope);
     }
-    return slots.run(peer, () async {
-      final session = await signal.getSession(peer);
-      final prekeys = [
-        for (final p in await signal.allPrekeys())
-          (PrekeyRecord(p.signed), PrekeyRecord(p.kyber)),
-      ];
-      final seen = [
-        for (final (k, s, b) in await signal.seenBaseKeys())
-          (kyberId: k, signedId: s, baseKey: b),
-      ];
-      final ({
-        Uint8List payload,
-        SessionRecord session,
-        SeenBaseKey? seen,
-        Uint8List peerIdentity,
-      }) r;
-      try {
-        r = _crypto.sessionDecrypt(
-          me.pair,
-          me.registrationId,
-          peer,
-          pinnedIdentity: base64.decode(pin.identityKey!),
-          session: session == null ? null : SessionRecord(session),
-          prekeys: prekeys,
-          seen: seen,
-          type: bytes[0],
-          ciphertext: Uint8List.fromList(bytes.sublist(1)),
-        );
-      } on KbCryptoException catch (e) {
-        return switch (e.code) {
-          KbCode.noSession => not('pending', DecryptReason.noSession),
-          KbCode.invalidPrekey => not('pending', DecryptReason.invalidPrekey),
-          KbCode.untrustedIdentity =>
-            not('pending', DecryptReason.untrustedIdentity),
-          KbCode.duplicate => not('key_missing', DecryptReason.contentKeyLost),
-          _ => not('failed', DecryptReason.badEnvelope),
-        };
-      }
-      final T p;
-      try {
-        p = decode(r.payload);
-      } catch (_) {
-        // The session still moved on: keep it, so the next message opens.
-        await db.transaction(() => signal.putSession(peer, r.session.bytes));
-        return not('failed', DecryptReason.badPayload);
-      }
-      var taken = false;
-      await db.transaction(() async {
-        await signal.putSession(peer, r.session.bytes);
-        final s = r.seen;
-        if (s != null) await signal.addSeenBaseKey(s.kyberId, s.signedId, s.baseKey);
-        taken = await commit(p, r.peerIdentity);
-      });
-      return taken
-          ? (state: 'ready', reason: null, value: p)
-          : not('failed', DecryptReason.badPayload);
-    });
+    final session = await signal.getSession(peer);
+    final prekeys = [
+      for (final p in await signal.allPrekeys())
+        (PrekeyRecord(p.signed), PrekeyRecord(p.kyber)),
+    ];
+    final seen = [
+      for (final (k, s, b) in await signal.seenBaseKeys())
+        (kyberId: k, signedId: s, baseKey: b),
+    ];
+    try {
+      final step = _crypto.sessionDecrypt(
+        me.pair,
+        me.registrationId,
+        peer,
+        pinnedIdentity: base64.decode(pin.identityKey!),
+        session: session == null ? null : SessionRecord(session),
+        prekeys: prekeys,
+        seen: seen,
+        type: bytes[0],
+        ciphertext: Uint8List.fromList(bytes.sublist(1)),
+      );
+      return (state: 'ready', reason: null, step: step);
+    } on KbCryptoException catch (e) {
+      return switch (e.code) {
+        KbCode.noSession => not('pending', DecryptReason.noSession),
+        KbCode.invalidPrekey => not('pending', DecryptReason.invalidPrekey),
+        KbCode.untrustedIdentity =>
+          not('pending', DecryptReason.untrustedIdentity),
+        KbCode.duplicate => not('key_missing', DecryptReason.contentKeyLost),
+        // A normal message (2) that no session here opens: mostly one sealed
+        // on a session lost at a sign-out, so its sender is asked again.
+        KbCode.invalidMessage when bytes[0] == 2 =>
+          not('pending', DecryptReason.noSession),
+        _ => not('failed', DecryptReason.badEnvelope),
+      };
+    }
   }
+
+  /// Opens one scheme-2 envelope from [peer] and hands its payload, decoded
+  /// by [decode], to [commit] with the peer's identity key, in the same
+  /// transaction that saves the session (P5: `sender_key` envelopes use it).
+  /// [decode] throwing is `bad_payload`; [commit] returning false too.
+  Future<({String state, String? reason, T? value})> openRaw<T>(
+    String peer,
+    String envelope, {
+    required T Function(Uint8List payload) decode,
+    required Future<bool> Function(T value, Uint8List peerIdentity) commit,
+  }) =>
+      slots.run(peer, () async {
+        final c = await openCopy(peer, envelope);
+        final r = c.step;
+        if (r == null) return (state: c.state, reason: c.reason, value: null);
+        const bad =
+            (state: 'failed', reason: DecryptReason.badPayload, value: null);
+        final T p;
+        try {
+          p = decode(r.payload);
+        } catch (_) {
+          // The session still moved on: keep it, so the next message opens.
+          await db.transaction(() => signal.putSession(peer, r.session.bytes));
+          return bad;
+        }
+        var taken = false;
+        await db.transaction(() async {
+          await signal.putSession(peer, r.session.bytes);
+          final s = r.seen;
+          if (s != null) await signal.addSeenBaseKey(s.kyberId, s.signedId, s.baseKey);
+          taken = await commit(p, r.peerIdentity);
+        });
+        return taken ? (state: 'ready', reason: null, value: p) : bad;
+      });
 
   // ── Resend (§8 "Messages that can't be opened", D-21) ──
 
-  /// Asks [sender] to send [recordId] again. Once per row per run.
-  Future<void> requestResend(String sender, String recordId, String chat) async {
-    if (!_asked.add(recordId)) return;
+  /// Asks [sender] to send [recordId] again, unless [sent] is before
+  /// [holdBefore]. Once per row per run.
+  Future<void> requestResend(String sender, String recordId, String chat,
+      {DateTime? sent}) {
+    final hold = holdBefore;
+    if (hold != null && sent != null && sent.isBefore(hold)) return Future.value();
+    if (!_asked.add(recordId)) return Future.value();
+    final signIn = _signIn;
+    return _asks = _asks.then((_) async {
+      if (signIn == _signIn) await _ask(sender, recordId, chat);
+    });
+  }
+
+  Future<void> _ask(String sender, String recordId, String chat) async {
     try {
+      if (await keys.has(recordId)) return;
       await server.create(
         recipient: sender,
         conversation: chat,
@@ -380,8 +521,8 @@ class SessionService {
     ).encode();
     final bundle = await bundleFor(env.sender);
     if (bundle == null) return; // no usable pin: the bubble gives up after 7 days
-    await slots.run(env.sender, () => db.transaction(() => signal.deleteSession(env.sender)));
-    final sealed = await seal(env.sender, payload, bundle: bundle);
+    await _restart(env.sender, bundle, sent: row.createdAt);
+    final sealed = await seal(env.sender, payload);
     await server.create(
       recipient: env.sender,
       conversation: chat,
@@ -401,6 +542,7 @@ class SessionService {
       return false;
     }
     if (bytes.isEmpty) return false;
+    late String opened;
     final r = await open(env.sender, env.body, null, env.conversation,
         commit: (p) async {
       final row = await db.messagesDao.getMessageByServerId(p.id);
@@ -413,10 +555,14 @@ class SessionService {
       }
       await _storeKeys(p.id, p);
       await db.messagesDao.setDecryptVerdict(row.localId, 'ready', null);
-      readyAfterResend?.call(row.localId);
+      opened = row.localId;
       return true;
     });
-    return r.state == 'ready';
+    if (r.state != 'ready') return false;
+    // Not inside the transaction: whoever reads the body would still be
+    // reading when it closes, and fail.
+    readyAfterResend?.call(opened);
+    return true;
   }
 
   /// Signal P5: whether [requester] may get group message [row] again.

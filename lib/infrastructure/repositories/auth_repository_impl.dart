@@ -1,4 +1,5 @@
 import '../../services/sender_key_service.dart' show kP5AskAfterSignIn;
+import '../../services/session_service.dart' show kSignedOutAt;
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -26,6 +27,7 @@ import '../../domain/repositories/auth_repository.dart';
 import '../media/media_blob_store.dart' show wipeMediaCache;
 import '../../services/app_config_service.dart' show kLegacyDeleteAfterSetting, kMaxMinVersionSetting, legacyDatePassedIn;
 import '../../services/encryption_service.dart';
+import '../../services/fcm_service.dart';
 import '../../services/history_backup_service.dart';
 import '../../features/chat/voice_draft_store.dart';
 
@@ -674,6 +676,8 @@ class AuthRepositoryImpl implements AuthRepository {
     // Signal P5 (D5): the sender keys held here are gone; after the next
     // sign-in, ask each group for new ones.
     await db.settingsDao.setSetting(kP5AskAfterSignIn, '1');
+    await db.settingsDao.setSetting(
+        kSignedOutAt, '${DateTime.now().millisecondsSinceEpoch}');
     pbClient.sessionEnded.value = false; // after clearAuth: nothing resumes
     await db.contactKeys.clear(); // raw-SQL table, not in allTables
     // Signal P1 raw-SQL tables (not in allTables either). Content and media
@@ -691,6 +695,7 @@ class AuthRepositoryImpl implements AuthRepository {
     }
     await wipeMediaCache();
     await wipeVoiceDrafts(getApplicationDocumentsDirectory);
+    await FcmService.clearAll();
   }
 
   static Future<void> _bestEffort(

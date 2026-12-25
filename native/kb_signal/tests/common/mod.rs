@@ -52,12 +52,17 @@ impl Party {
     }
 
     pub fn start(&self, peer: &Party) -> Vec<u8> {
+        self.start_on(peer, None)
+    }
+
+    /// A new session on top of `current`.
+    pub fn start_on(&self, peer: &Party, current: Option<&[u8]>) -> Vec<u8> {
         let p = &peer.prekeys;
         ok(
             kb_session_start,
             Out::default()
                 .field(&self.pair).u32(self.reg).field(peer.uid.as_bytes()).field(&peer.public).u32(peer.reg)
-                .u32(7).field(&p[2]).field(&p[3]).u32(9).field(&p[4]).field(&p[5]),
+                .u32(7).field(&p[2]).field(&p[3]).u32(9).field(&p[4]).field(&p[5]).opt(current),
         )
         .remove(0)
     }

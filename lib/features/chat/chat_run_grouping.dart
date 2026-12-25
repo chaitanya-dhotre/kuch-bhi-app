@@ -83,9 +83,13 @@ bool unitHolds(Iterable<Message> rows, Message target) => rows.any(
 );
 
 /// 12.5 F3: what an album holds, for quotes, banners, previews and cards.
-String albumLabel(Iterable<Message> rows) {
-  final photos = rows.where((m) => m.type == 'image').length;
-  final videos = rows.where((m) => m.type == 'video').length;
+String albumLabel(Iterable<Message> rows) =>
+    albumTypesLabel(rows.map((m) => m.type));
+
+/// [albumLabel] from the message types alone (a notification has no rows).
+String albumTypesLabel(Iterable<String> types) {
+  final photos = types.where((t) => t == 'image').length;
+  final videos = types.where((t) => t == 'video').length;
   String n(int c, String one) => c == 1 ? '1 $one' : '$c ${one}s';
   if (videos == 0) return n(photos, 'photo');
   if (photos == 0) return n(videos, 'video');

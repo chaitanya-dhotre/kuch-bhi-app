@@ -90,6 +90,8 @@ pub fn prekeys_new(mut i: In) -> R<Out> {
         .field(&kpk.signature()?))
 }
 
+/// With `current` (the peer's session record so far) the new session starts on top of it: libsignal
+/// archives the one in use, so messages the peer still sends on it open.
 pub fn session_start(mut i: In) -> R<Out> {
     let pair = identity_pair(i.field()?)?;
     let reg = i.u32()?;
@@ -102,6 +104,7 @@ pub fn session_start(mut i: In) -> R<Out> {
     let kyber_id = i.u32()?;
     let kyber_pub = kem::PublicKey::deserialize(i.field()?).map_err(bad)?;
     let kyber_sig = i.field()?.to_vec();
+    let current = i.opt()?;
     i.end()?;
     let bundle = PreKeyBundle::new(
         peer_reg,
@@ -117,7 +120,7 @@ pub fn session_start(mut i: In) -> R<Out> {
     )
     .map_err(bad)?;
     let mut ids = identities(pair, reg, &peer, Some(pinned))?;
-    let mut ss = InMemSessionStore::new();
+    let mut ss = sessions(&peer, current)?;
     block_on(initiate_session(&peer, &local(), &mut ss, &mut ids, &bundle, SystemTime::now(), &mut rand::rng()))?;
     Ok(Out::default().field(&saved_session(&ss, &peer)?))
 }

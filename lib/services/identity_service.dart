@@ -216,6 +216,10 @@ class IdentityService {
   /// A chat line for [userId] of an [IdLine] kind.
   Future<void> Function(String userId, String kind)? onLine;
 
+  /// After a sign-in: the history backup may still bring the pins that the
+  /// sign-out wiped (wired by the repository).
+  Future<bool> Function()? backupStillBrings;
+
   /// Pins changed: the envelope queue re-runs (held rows), sends retry.
   void Function(Set<String> userIds)? onPinsChanged;
 
@@ -775,6 +779,7 @@ class IdentityService {
       ),
       _Checker(crypto),
       serverOldKey: old?.read<String?>('public_key'),
+      backupStillBrings: backupStillBrings,
     );
     switch (change) {
       case IdentityChange.none:
